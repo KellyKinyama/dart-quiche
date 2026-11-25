@@ -21,6 +21,22 @@ Uint8List _bytes(void Function(Octets w) build) {
 }
 
 void main() {
+  test('stream cancellation encodes its ID without acknowledging inserts', () {
+    final decoder = QpackDecoder()..setMaxCapacity(1024);
+    decoder.control(_bytes((out) {
+      encodeInt(1024, 0x20, 5, out);
+      encodeInt(1, 0x40, 5, out);
+      out.putBytes(_b('x'));
+      encodeStr(_b('a'), 0, 7, out, lowerCase: false);
+    }));
+    decoder.cancelStream(260);
+    final feedback = Octets.withSlice(decoder.takeDecoderStream());
+    expect(feedback.peekU8() & 0xc0, 0x40);
+    expect(decodeInt(feedback, 6), 260);
+    expect(decodeInt(feedback, 6), 1);
+    expect(feedback.cap, 0);
+  });
+
   test('static-only and failed field sections emit no acknowledgment', () {
     final decoder = QpackDecoder();
     decoder.decode(Uint8List.fromList([0, 0, 0xd9]), 1024, streamId: 4);

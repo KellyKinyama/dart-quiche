@@ -75,6 +75,66 @@ List<H3Event> _drain(H3Connection h3) {
 }
 
 void main() {
+  for (final partialFin in [false, true]) {
+    test('reset queues cancellation once with partial FIN=$partialFin', () {
+      final transport = _handshake();
+      final client = H3Connection.client(transport.client);
+      final server = H3Connection.server(transport.server);
+      H3Connection.pump(transport.client, transport.server);
+      H3Connection.pump(transport.server, transport.client);
+      _drain(client);
+      _drain(server);
+      if (partialFin) {
+        transport.client.streamSend(0, Uint8List.fromList([1, 10, 0]), fin: true);
+        H3Connection.pump(transport.client, transport.server);
+        _drain(server);
+      } else {
+        transport.client.streamSend(0, Uint8List(0));
+      }
+      transport.client.streamReset(0, 0x10c);
+      H3Connection.pump(transport.client, transport.server);
+      expect(transport.server.streamRecvError(0), 0x10c);
+      _drain(server);
+      H3Connection.pump(transport.server, transport.client);
+      final feedback = Uint8List(64);
+      final (length, _) = transport.client.streamRecv(11, feedback);
+      final cursor = Octets.withSlice(Uint8List.sublistView(feedback, 0, length));
+      expect(cursor.peekU8() & 0xc0, 0x40);
+      expect(decodeInt(cursor, 6), 0);
+      expect(cursor.cap, 0);
+      _drain(server);
+      H3Connection.pump(transport.server, transport.client);
+      expect(transport.client.streamReadable(11), isFalse);
+    });
+  }
+
+  test('abandoning a local request emits QPACK cancellation once', () {
+    final transport = _handshake();
+    final client = H3Connection.client(transport.client);
+    final server = H3Connection.server(transport.server);
+    H3Connection.pump(transport.client, transport.server);
+    H3Connection.pump(transport.server, transport.client);
+    _drain(client);
+    _drain(server);
+    final request = client.sendRequest([
+      H3Header(_b(':method'), _b('GET')),
+      H3Header(_b(':scheme'), _b('https')),
+      H3Header(_b(':authority'), _b('example.com')),
+      H3Header(_b(':path'), _b('/')),
+    ], fin: false);
+    H3Connection.pump(transport.client, transport.server);
+    _drain(server);
+    client.cancelRequest(request);
+    client.cancelRequest(request);
+    H3Connection.pump(transport.client, transport.server);
+    final feedback = Uint8List(64);
+    final (length, _) = transport.server.streamRecv(10, feedback);
+    final cursor = Octets.withSlice(Uint8List.sublistView(feedback, 0, length));
+    expect(cursor.peekU8() & 0xc0, 0x40);
+    expect(decodeInt(cursor, 6), request);
+    expect(cursor.cap, 0);
+  });
+
   for (final limit in const <int?>[null, 0, 1]) {
     test('HTTP/3 applies peer blocked-stream setting $limit', () {
       final transport = _handshake();

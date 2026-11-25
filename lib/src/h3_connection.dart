@@ -22,6 +22,7 @@ import 'h3_stream.dart';
 import 'octets.dart';
 import 'packet_type.dart';
 import 'qpack.dart';
+import 'ranges.dart';
 
 /// Sealed base type for events surfaced by [H3Connection.pollEvent].
 sealed class H3Event {
@@ -230,6 +231,7 @@ class H3Connection {
 
   final QpackEncoder _qpackEnc = QpackEncoder();
   final QpackDecoder _qpackDec = QpackDecoder();
+  final Map<int, RangeSet> _cancelledRequestSequences = {};
 
   // IDs of the local uni streams we opened (control / qpack-enc /
   // qpack-dec). Set in the constructor.
@@ -722,6 +724,30 @@ class H3Connection {
     }
   }
 
+  bool _isCancelledRequest(int streamId) =>
+      _cancelledRequestSequences[streamId & 1]?.contains(streamId >> 2) ?? false;
+
+  void _cancelRequestRead(int streamId) {
+    if (_isCancelledRequest(streamId)) return;
+    final sequence = streamId >> 2;
+    _cancelledRequestSequences.putIfAbsent(streamId & 1, RangeSet.new)
+        .insert(sequence, sequence + 1);
+    final request = _reqStreams.remove(streamId);
+    if (request == null || !request.isWtBidi) _qpackDec.cancelStream(streamId);
+  }
+
+  void cancelRequest(int streamId, {int errorCode = 0x10c}) {
+    if ((streamId & 2) != 0) throw ArgumentError.value(streamId, 'streamId');
+    if (_isCancelledRequest(streamId)) return;
+    if (!conn.streamIds.contains(streamId)) {
+      throw ArgumentError.value(streamId, 'streamId', 'unknown request stream');
+    }
+    conn.streamStopSending(streamId, errorCode);
+    conn.streamReset(streamId, errorCode);
+    _cancelRequestRead(streamId);
+    _flushQpackStreams();
+  }
+
   void _drainReadableStreams() {
     // We don't have a stream-iterator on Connection — instead we know
     // the set of streams the QUIC layer has touched via internal
@@ -749,8 +775,13 @@ class H3Connection {
       touched.add(id);
     }
     for (final id in touched) {
-      if (!conn.streamReadable(id)) continue;
       final isBidi = (id & 0x2) == 0;
+      if (isBidi && _isCancelledRequest(id)) continue;
+      if (isBidi && conn.streamRecvError(id) != null) {
+        _cancelRequestRead(id);
+        continue;
+      }
+      if (!conn.streamReadable(id)) continue;
       final scratch = Uint8List(8192);
       var guard = 16;
       while (guard-- > 0) {

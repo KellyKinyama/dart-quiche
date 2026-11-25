@@ -2051,6 +2051,8 @@ class Connection {
     return s != null && s.isReadable();
   }
 
+  int? streamRecvError(int id) => _streams[id]?.recv.error;
+
   /// Ids of every stream the QUIC layer currently tracks (either
   /// direction). Lets higher layers discover peer-opened streams —
   /// including high-id WebTransport uni/bidi streams — without having

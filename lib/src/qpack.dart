@@ -440,6 +440,14 @@ class QpackDecoder {
   /// SETTINGS_QPACK_MAX_TABLE_CAPACITY.
   void setMaxCapacity(int v) => _dyn.maxAllowedCapacity = v;
 
+  void cancelStream(int streamId) {
+    if (_dyn.maxAllowedCapacity == 0) return;
+    final feedback = Uint8List(16);
+    final cursor = Octets.withSlice(feedback);
+    encodeInt(streamId, 0x40, 6, cursor);
+    _decoderStream.addAll(Uint8List.sublistView(feedback, 0, cursor.off));
+  }
+
   /// Drain pending decoder-stream bytes (Insert Count Increment et al.)
   /// the caller should write to the QPACK decoder unidi stream.
   Uint8List takeDecoderStream() {
