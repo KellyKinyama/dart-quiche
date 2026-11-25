@@ -40,6 +40,9 @@ const int maxStreamId = 1 << 60;
 /// Default connection receive credit advertised in `initial_max_data`.
 const int defaultInitialMaxData = 1 << 20;
 
+/// Default per-stream receive credit advertised in `initial_max_stream_data_*`.
+const int defaultInitialMaxStreamData = 1 << 18;
+
 /// An unrecognised transport parameter preserved during decode.
 class UnknownTransportParameter {
   final int id;

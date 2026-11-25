@@ -126,6 +126,10 @@ class Connection {
   /// Bytes charged against connection receive credit by per-stream high offsets.
   int _receivedTotal = 0;
 
+  final int _localInitialMaxStreamDataBidiLocal;
+  final int _localInitialMaxStreamDataBidiRemote;
+  final int _localInitialMaxStreamDataUni;
+
   /// Connection-level receive credit and MAX_DATA replenishment state.
   final FlowControl _localFc;
 
@@ -415,11 +419,17 @@ class Connection {
     Pacer? pacer,
     int maxSendUdpPayload = 1500,
     int initialMaxData = defaultInitialMaxData,
+    int initialMaxStreamDataBidiLocal = defaultInitialMaxStreamData,
+    int initialMaxStreamDataBidiRemote = defaultInitialMaxStreamData,
+    int initialMaxStreamDataUni = defaultInitialMaxStreamData,
     this.discoverPmtu = false,
     this.tokenIssuer,
     Uint8List? initialToken,
     this.qlog,
-  }) : _localFc = FlowControl(
+  }) : _localInitialMaxStreamDataBidiLocal = initialMaxStreamDataBidiLocal,
+       _localInitialMaxStreamDataBidiRemote = initialMaxStreamDataBidiRemote,
+       _localInitialMaxStreamDataUni = initialMaxStreamDataUni,
+       _localFc = FlowControl(
                maxData: initialMaxData,
                window: initialMaxData,
                maxWindow: _appStreamMaxData,
@@ -1800,10 +1810,15 @@ class Connection {
     } else {
       peerCredit = 0;
     }
+    final maxRxData = isLocal
+        ? (bidi ? _localInitialMaxStreamDataBidiLocal : 0)
+        : (bidi
+              ? _localInitialMaxStreamDataBidiRemote
+              : _localInitialMaxStreamDataUni);
     final maxTxData = peerCredit > 0 ? peerCredit : _appStreamMaxData;
     final s = Stream(
       id: id,
-      maxRxData: _appStreamMaxData,
+      maxRxData: maxRxData,
       maxTxData: maxTxData,
       bidi: bidi,
       local: isLocal,

@@ -15,7 +15,11 @@ import 'package:test/test.dart';
 import '_packet_test_helpers.dart';
 
 ({Connection conn, PktNumSpaceMap senderSpaces, Uint8List dcid})
-_applicationPair({int initialMaxData = 1 << 20}) {
+_applicationPair({
+  int initialMaxData = 1 << 20,
+  int initialMaxStreamDataBidiLocal = 1 << 18,
+  int initialMaxStreamDataBidiRemote = 1 << 18,
+}) {
   final clientKp = KeyPair.generate();
   final serverKp = KeyPair.generate();
   final shared = x25519ShareSecret(
@@ -35,7 +39,13 @@ _applicationPair({int initialMaxData = 1 << 20}) {
   final senderSpaces = PktNumSpaceMap()
     ..installApplicationKeys(secrets, isServer: false);
   final conn =
-      Connection(localCid: dcid, isServer: true, initialMaxData: initialMaxData)
+      Connection(
+          localCid: dcid,
+          isServer: true,
+          initialMaxData: initialMaxData,
+          initialMaxStreamDataBidiLocal: initialMaxStreamDataBidiLocal,
+          initialMaxStreamDataBidiRemote: initialMaxStreamDataBidiRemote,
+        )
         ..peerCid = Uint8List.fromList(const [0x10, 0x20, 0x30, 0x40])
         ..spaces.installApplicationKeys(secrets, isServer: true);
   return (conn: conn, senderSpaces: senderSpaces, dcid: dcid);
@@ -328,5 +338,51 @@ void main() {
       if (frame is MaxDataFrame) maxDataFrames.add(frame);
     }
     expect(maxDataFrames, contains(const MaxDataFrame(2000)));
+  });
+
+  test('reading a stream triggers MAX_STREAM_DATA and accepts more bytes', () {
+    final pair = _applicationPair(initialMaxStreamDataBidiRemote: 64);
+    final sender = pair.senderSpaces.crypto(Epoch.application).cryptoSeal!;
+    pair.conn.recv(
+      buildShortHeaderPacket(
+        dcid: pair.dcid,
+        pn: 0,
+        pnLen: 2,
+        seal: sender,
+        frame: StreamFrame(
+          streamId: 0,
+          data: RangeBuf.from(Uint8List(64), 0, false),
+        ),
+      ),
+    );
+    expect(pair.conn.streamRecv(0, Uint8List(64)).$1, 64);
+
+    final outbound = pair.conn.send(Epoch.application)!;
+    final decrypted = decryptShortHeaderPacket(
+      wire: outbound,
+      dcidLen: pair.dcid.length,
+      open: pair.senderSpaces.crypto(Epoch.application).cryptoOpen!,
+    );
+    final frames = Octets.withSlice(decrypted.payload);
+    MaxStreamDataFrame? maxStreamData;
+    while (frames.cap > 0) {
+      final frame = Frame.fromBytes(frames, PacketType.short);
+      if (frame is MaxStreamDataFrame) maxStreamData = frame;
+    }
+    expect(maxStreamData, const MaxStreamDataFrame(streamId: 0, max: 128));
+
+    pair.conn.recv(
+      buildShortHeaderPacket(
+        dcid: pair.dcid,
+        pn: 1,
+        pnLen: 2,
+        seal: sender,
+        frame: StreamFrame(
+          streamId: 0,
+          data: RangeBuf.from(Uint8List(64), 64, false),
+        ),
+      ),
+    );
+    expect(pair.conn.streamRecv(0, Uint8List(64)).$1, 64);
   });
 }

@@ -5,7 +5,8 @@ import '../buffer.dart';
 import '../handshake/client_hello.dart';
 import '../handshake/psk_offer.dart';
 import '../handshake/tls_msg.dart';
-import '../../transport_params.dart' show defaultInitialMaxData;
+import '../../transport_params.dart'
+  show defaultInitialMaxData, defaultInitialMaxStreamData;
 
 /// ------------------------------------------------------------
 /// QUIC transport parameter IDs ( 0x0004;/// QUIC transport parameter IDs (RFC 9000)
@@ -185,9 +186,9 @@ ClientHello buildInitialClientHello({
     ..add(_tpInt(tpMaxIdleTimeout, 30000))
     ..add(_tpInt(tpMaxUdpPayloadSize, 65527))
     ..add(_tpInt(tpInitialMaxData, defaultInitialMaxData))
-    ..add(_tpInt(tpInitialMaxStreamDataBidiLocal, 1 << 18))
-    ..add(_tpInt(tpInitialMaxStreamDataBidiRemote, 1 << 18))
-    ..add(_tpInt(tpInitialMaxStreamDataUni, 1 << 18))
+    ..add(_tpInt(tpInitialMaxStreamDataBidiLocal, defaultInitialMaxStreamData))
+    ..add(_tpInt(tpInitialMaxStreamDataBidiRemote, defaultInitialMaxStreamData))
+    ..add(_tpInt(tpInitialMaxStreamDataUni, defaultInitialMaxStreamData))
     ..add(_tpInt(tpInitialMaxStreamsBidi, 128))
     ..add(_tpInt(tpInitialMaxStreamsUni, 128))
     ..add(_tpInt(tpActiveConnectionIdLimit, 4))
