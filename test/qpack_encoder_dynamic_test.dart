@@ -17,6 +17,87 @@ import 'package:test/test.dart';
 Uint8List _b(String s) => Uint8List.fromList(s.codeUnits);
 
 void main() {
+  test('zero blocked-stream limit uses literals until inserts are acknowledged', () {
+    final encoder = QpackEncoder()..setCapacity(1024);
+    encoder.insertLiteral(_b('x-blocked'), _b('value'));
+    final out = Uint8List(256);
+    final length = encoder.encode([H3Header(_b('x-blocked'), _b('value'))], out,
+        streamId: 4);
+    expect(out[0], 0);
+    expect(encoder.blockedStreamCount, 0);
+    final decoded = QpackDecoder().decode(Uint8List.sublistView(out, 0, length), 1024);
+    expect(decoded.single.value, orderedEquals(_b('value')));
+    encoder.decoderStream(Uint8List.fromList([1]));
+    encoder.encode([H3Header(_b('x-blocked'), _b('value'))], out, streamId: 8);
+    expect(out[0], 2);
+    expect(encoder.blockedStreamCount, 0);
+  });
+
+  test('blocked limit counts streams rather than sections', () {
+    final encoder = QpackEncoder(maxBlockedStreams: 1)..setCapacity(1024);
+    encoder.insertLiteral(_b('x-first'), _b('a'));
+    encoder.insertLiteral(_b('x-second'), _b('b'));
+    final out = Uint8List(256);
+    encoder.encode([H3Header(_b('x-first'), _b('a'))], out, streamId: 4);
+    expect(encoder.blockedStreamCount, 1);
+    encoder.encode([H3Header(_b('x-second'), _b('b'))], out, streamId: 8);
+    expect(out[0], 0);
+    encoder.encode([H3Header(_b('x-second'), _b('b'))], out, streamId: 4);
+    expect(out[0], 3);
+    expect(encoder.blockedStreamCount, 1);
+    encoder.decoderStream(Uint8List.fromList([1]));
+    expect(encoder.blockedStreamCount, 1);
+    encoder.encode([H3Header(_b('x-first'), _b('a'))], out, streamId: 8);
+    expect(out[0], 2);
+    expect(encoder.blockedStreamCount, 1);
+    encoder.decoderStream(Uint8List.fromList([1]));
+    expect(encoder.blockedStreamCount, 0);
+  });
+
+  test('cancellation and section acknowledgment reopen the blocked budget', () {
+    final encoder = QpackEncoder(maxBlockedStreams: 1)..setCapacity(1024);
+    encoder.insertLiteral(_b('x-first'), _b('a'));
+    final out = Uint8List(256);
+    encoder.encode([H3Header(_b('x-first'), _b('a'))], out, streamId: 4);
+    encoder.decoderStream(Uint8List.fromList([0x44]));
+    expect(encoder.knownReceivedCount, 0);
+    expect(encoder.blockedStreamCount, 0);
+    encoder.encode([H3Header(_b('x-first'), _b('a'))], out, streamId: 8);
+    expect(out[0], 2);
+    encoder.decoderStream(Uint8List.fromList([0x88]));
+    expect(encoder.knownReceivedCount, 1);
+    expect(encoder.blockedStreamCount, 0);
+    encoder.insertLiteral(_b('x-second'), _b('b'));
+    encoder.encode([H3Header(_b('x-second'), _b('b'))], out, streamId: 12);
+    expect(out[0], 3);
+    expect(encoder.blockedStreamCount, 1);
+  });
+
+  test('fallback can reference older acknowledged matches and names', () {
+    final encoder = QpackEncoder()..setCapacity(1024);
+    encoder.insertLiteral(_b('x-name'), _b('old'));
+    encoder.decoderStream(Uint8List.fromList([1]));
+    encoder.insertLiteral(_b('x-name'), _b('new'));
+    final out = Uint8List(256);
+    encoder.encode([H3Header(_b('x-name'), _b('old'))], out, streamId: 4);
+    expect(out[0], 2);
+    encoder.encode([H3Header(_b('x-name'), _b('different'))], out, streamId: 8);
+    expect(out[0], 2);
+    expect(encoder.blockedStreamCount, 0);
+  });
+
+  test('failed encoding does not consume the blocked-stream budget', () {
+    final encoder = QpackEncoder(maxBlockedStreams: 1)..setCapacity(1024);
+    encoder.insertLiteral(_b('x-first'), _b('a'));
+    expect(() => encoder.encode([H3Header(_b('x-first'), _b('a'))], Uint8List(0),
+        streamId: 4), throwsA(isA<BufferTooShortError>()));
+    expect(encoder.blockedStreamCount, 0);
+    final out = Uint8List(256);
+    encoder.encode([H3Header(_b('x-first'), _b('a'))], out, streamId: 8);
+    expect(out[0], 2);
+    expect(encoder.blockedStreamCount, 1);
+  });
+
   test('unacknowledged inserts cannot be evicted even without references', () {
     final encoder = QpackEncoder()..setCapacity(64);
     expect(encoder.insertLiteral(_b('x'), _b('a')), 0);
@@ -83,7 +164,7 @@ void main() {
   });
 
   test('section acknowledgments advance known count in FIFO order', () {
-    final encoder = QpackEncoder()..setCapacity(1024);
+    final encoder = QpackEncoder(maxBlockedStreams: 1)..setCapacity(1024);
     encoder.insertLiteral(_b('x-first'), _b('a'));
     encoder.encode([H3Header(_b('x-first'), _b('a'))], Uint8List(256), streamId: 4);
     encoder.insertLiteral(_b('x-second'), _b('b'));
@@ -97,7 +178,7 @@ void main() {
   });
 
   test('cancellation releases all sections without acknowledging inserts', () {
-    final encoder = QpackEncoder()..setCapacity(1024);
+    final encoder = QpackEncoder(maxBlockedStreams: 1)..setCapacity(1024);
     encoder.insertLiteral(_b('x-first'), _b('a'));
     for (var index = 0; index < 2; index++) {
       encoder.encode([H3Header(_b('x-first'), _b('a'))], Uint8List(256), streamId: 8);
@@ -139,7 +220,7 @@ void main() {
     encodeInt(64, 0, 6, out);
     final instructions = Uint8List.sublistView(storage, 0, out.off);
     QpackEncoder feedbackEncoder() {
-      final encoder = QpackEncoder()..setCapacity(8192);
+      final encoder = QpackEncoder(maxBlockedStreams: 1)..setCapacity(8192);
       for (var index = 0; index < 65; index++) {
         encoder.insertLiteral(_b('x'), _b('$index'));
       }
@@ -213,7 +294,7 @@ void main() {
   });
 
   test('encoder + decoder round-trip with a dynamic entry reused twice', () {
-    final enc = QpackEncoder()..setCapacity(1024);
+    final enc = QpackEncoder(maxBlockedStreams: 1)..setCapacity(1024);
     final dec = QpackDecoder()..setMaxCapacity(1024);
 
     // Feed the decoder our Set Capacity.
@@ -248,7 +329,7 @@ void main() {
 
   test('dynamic name match emits literal-with-name-ref (dyn) when the '
       'value differs', () {
-    final enc = QpackEncoder()..setCapacity(1024);
+    final enc = QpackEncoder(maxBlockedStreams: 1)..setCapacity(1024);
     final dec = QpackDecoder()..setMaxCapacity(1024);
     dec.control(enc.takeEncoderStream());
 

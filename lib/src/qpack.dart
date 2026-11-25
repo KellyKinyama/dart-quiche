@@ -52,6 +52,7 @@ class QpackEncoder {
   final _InstructionBuffer _decoderInstructions = _InstructionBuffer();
   final Map<int, List<_OutstandingSection>> _outstandingSections = {};
   int _knownReceivedCount = 0;
+  int _maxBlockedStreams = 0;
 
   /// How many times each (name, value) pair has been encoded since
   /// construction. Used by [encode] to decide whether to proactively
@@ -67,7 +68,19 @@ class QpackEncoder {
   /// blocks then encode it as a one-byte dynamic-indexed reference.
   int insertionThreshold = 2;
 
-  QpackEncoder();
+  QpackEncoder({int maxBlockedStreams = 0}) {
+    setMaxBlockedStreams(maxBlockedStreams);
+  }
+
+  int get blockedStreamCount => _outstandingSections.values.where((sections) =>
+      sections.any((section) => section.requiredInsertCount > _knownReceivedCount)).length;
+
+  void setMaxBlockedStreams(int value) {
+    if (value < 0 || value < blockedStreamCount) {
+      throw ArgumentError.value(value, 'value', 'below the current blocked stream count');
+    }
+    _maxBlockedStreams = value;
+  }
 
   /// Current capacity of our local dynamic table in octets.
   int get capacity => _dyn.capacity;
@@ -202,8 +215,14 @@ class QpackEncoder {
     // can carry the right Required Insert Count.
     final reps = <_Rep>[];
     var maxAbsRefPlusOne = 0;
+    final alreadyBlocked = _outstandingSections[streamId]?.any(
+      (section) => section.requiredInsertCount > _knownReceivedCount) ?? false;
+    final referenceLimit = alreadyBlocked || blockedStreamCount < _maxBlockedStreams
+      ? _dyn.insertCount
+      : _knownReceivedCount;
     for (final h in headers) {
-      final dynFull = _dyn.findFullMatch(h.name, h.value);
+      final dynFull = _dyn.findFullMatch(h.name, h.value,
+        maxInsertCount: referenceLimit);
       if (dynFull != null) {
         reps.add(_Rep.dynIndexed(dynFull));
         if (dynFull + 1 > maxAbsRefPlusOne) maxAbsRefPlusOne = dynFull + 1;
@@ -219,7 +238,7 @@ class QpackEncoder {
         }
         continue;
       }
-      final dynName = _dyn.findNameMatch(h.name);
+      final dynName = _dyn.findNameMatch(h.name, maxInsertCount: referenceLimit);
       if (dynName != null) {
         reps.add(_Rep.dynLiteralName(dynName, h.value));
         if (dynName + 1 > maxAbsRefPlusOne) maxAbsRefPlusOne = dynName + 1;
@@ -715,8 +734,9 @@ class _DynamicTable {
 
   /// Linear scan for an entry whose name and value both match. Returns
   /// the absolute index of the newest such entry, or null.
-  int? findFullMatch(Uint8List name, Uint8List value) {
+  int? findFullMatch(Uint8List name, Uint8List value, {int? maxInsertCount}) {
     for (var slot = _entries.length - 1; slot >= 0; slot--) {
+      if (maxInsertCount != null && _droppedCount + slot >= maxInsertCount) continue;
       final e = _entries[slot];
       if (_eq(e.name, name) && _eq(e.value, value)) {
         return _droppedCount + slot;
@@ -727,8 +747,9 @@ class _DynamicTable {
 
   /// Linear scan for an entry whose name matches. Returns the absolute
   /// index of the newest such entry, or null.
-  int? findNameMatch(Uint8List name) {
+  int? findNameMatch(Uint8List name, {int? maxInsertCount}) {
     for (var slot = _entries.length - 1; slot >= 0; slot--) {
+      if (maxInsertCount != null && _droppedCount + slot >= maxInsertCount) continue;
       if (_eq(_entries[slot].name, name)) return _droppedCount + slot;
     }
     return null;

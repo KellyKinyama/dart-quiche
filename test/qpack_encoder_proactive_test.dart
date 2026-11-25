@@ -44,7 +44,7 @@ void main() {
 
   test('second encode of the same pair triggers an insert and the '
       'third block uses a dynamic-indexed reference', () {
-    final enc = QpackEncoder()..setCapacity(4096);
+    final enc = QpackEncoder(maxBlockedStreams: 1)..setCapacity(4096);
     enc.takeEncoderStream();
 
     final out1 = Uint8List(256);
@@ -116,7 +116,7 @@ void main() {
 
   test('encoder stream + header blocks round-trip through a fresh '
       'QpackDecoder', () {
-    final enc = QpackEncoder()..setCapacity(4096);
+    final enc = QpackEncoder(maxBlockedStreams: 1)..setCapacity(4096);
     final dec = QpackDecoder()..setMaxCapacity(4096);
 
     // Encoder ships Set Capacity first; decoder must consume it.

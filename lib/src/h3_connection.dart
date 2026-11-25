@@ -858,6 +858,7 @@ class H3Connection {
         if (frameType == settingsFrameTypeId) {
           final f = H3Frame.fromBytes(frameType, payloadLen, payload);
           if (f is H3SettingsFrame) {
+            _qpackEnc.setMaxBlockedStreams(f.qpackBlockedStreams ?? 0);
             // Honour SETTINGS_QPACK_MAX_TABLE_CAPACITY: cap our
             // encoder's local dynamic-table mirror to the peer's
             // advertised limit. Emits a Set Capacity instruction on

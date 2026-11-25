@@ -75,6 +75,46 @@ List<H3Event> _drain(H3Connection h3) {
 }
 
 void main() {
+  for (final limit in const <int?>[null, 0, 1]) {
+    test('HTTP/3 applies peer blocked-stream setting $limit', () {
+      final transport = _handshake();
+      final server = H3Connection.server(transport.server);
+      final control = Uint8List(128);
+      final controlCursor = Octets.withSlice(control)..putVarint(0);
+      H3SettingsFrame(qpackMaxTableCapacity: 4096, qpackBlockedStreams: limit)
+          .toBytes(controlCursor);
+      transport.client.streamSend(2,
+          Uint8List.sublistView(control, 0, controlCursor.off));
+      final request = Uint8List(256);
+      final requestLength = QpackEncoder().encode([
+        H3Header(_b(':method'), _b('GET')),
+        H3Header(_b(':scheme'), _b('https')),
+        H3Header(_b(':authority'), _b('example.com')),
+        H3Header(_b(':path'), _b('/')),
+      ], request);
+      final frame = Uint8List(300);
+      final frameLength = H3HeadersFrame(
+          Uint8List.sublistView(request, 0, requestLength))
+          .toBytes(Octets.withSlice(frame));
+      transport.client.streamSend(0,
+          Uint8List.sublistView(frame, 0, frameLength), fin: true);
+      H3Connection.pump(transport.client, transport.server);
+      expect(_drain(server).whereType<H3HeadersEvent>(), hasLength(1));
+      expect(server.qpackInsertLiteral(_b('x-budget'), _b('value')), 0);
+      server.sendResponse(0, [
+        H3Header(_b(':status'), _b('200')),
+        H3Header(_b('x-budget'), _b('value')),
+      ], fin: true);
+      H3Connection.pump(transport.server, transport.client);
+      final response = Uint8List(1024);
+      final (length, _) = transport.client.streamRecv(0, response);
+      final cursor = Octets.withSlice(Uint8List.sublistView(response, 0, length));
+      expect(cursor.getVarint(), headersFrameTypeId);
+      final headerBlock = cursor.getBytes(cursor.getVarint());
+      expect(headerBlock.getU8(), limit == 1 ? 2 : 0);
+    });
+  }
+
   test('dynamic insertion survives polling between transport fragments', () {
     final transport = _handshake();
     final client = H3Connection.client(transport.client);
