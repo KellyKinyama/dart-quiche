@@ -48,6 +48,7 @@ class QpackError implements Exception {
 class QpackEncoder {
   final _DynamicTable _dyn = _DynamicTable();
   final List<int> _encoderStream = <int>[];
+  final _InstructionBuffer _decoderInstructions = _InstructionBuffer();
 
   /// How many times each (name, value) pair has been encoded since
   /// construction. Used by [encode] to decide whether to proactively
@@ -84,8 +85,13 @@ class QpackEncoder {
   /// Resize the local dynamic table and emit Set Dynamic Table
   /// Capacity (RFC 9204 §4.3.1) on the encoder stream. The peer's
   /// SETTINGS_QPACK_MAX_TABLE_CAPACITY must already permit [v].
-  void setCapacity(int v) {
-    _dyn.maxAllowedCapacity = v;
+  /// [maxCapacity] supplies that negotiated limit when it exceeds [v];
+  /// omitting it preserves the largest previously configured capacity.
+  void setCapacity(int v, {int? maxCapacity}) {
+    final maximum = maxCapacity ??
+        (v > _dyn.maxAllowedCapacity ? v : _dyn.maxAllowedCapacity);
+    if (v > maximum) throw QpackError.dynamicTableTooSmall;
+    _dyn.maxAllowedCapacity = maximum;
     _dyn.setCapacity(v);
     final tmp = Uint8List(16);
     final w = Octets.withSlice(tmp);
@@ -118,9 +124,7 @@ class QpackEncoder {
   /// Increment per RFC 9204 §4.4). Currently parsed but not acted on
   /// — we do not yet evict against acks.
   void decoderStream(Uint8List buf) {
-    if (buf.isEmpty) return;
-    final b = Octets.withSlice(Uint8List.fromList(buf));
-    while (b.cap > 0) {
+    _decoderInstructions.process(buf, (b) {
       final first = b.peekU8();
       if ((first & 0x80) != 0) {
         // 0b1xxxxxxx — Section Acknowledgement, prefix-7 stream id.
@@ -132,7 +136,7 @@ class QpackEncoder {
         // 0b00xxxxxx — Insert Count Increment, prefix-6 increment.
         decodeInt(b, 6);
       }
-    }
+    }, maxPendingBytes: 16);
   }
 
   /// Encodes [headers] into [out] starting at offset 0, returning the
@@ -203,7 +207,7 @@ class QpackEncoder {
       encodeInt(0, 0, 8, b);
       encodeInt(0, 0, 7, b);
     } else {
-      final maxEntries = _dyn.capacity ~/ 32;
+      final maxEntries = _dyn.maxAllowedCapacity ~/ 32;
       final encRic = maxEntries == 0
           ? 0
           : (maxAbsRefPlusOne % (2 * maxEntries)) + 1;
@@ -346,6 +350,7 @@ _Representation _representationFromByte(int b) {
 
 class QpackDecoder {
   final _DynamicTable _dyn = _DynamicTable();
+  final _InstructionBuffer _encoderInstructions = _InstructionBuffer();
 
   /// Decoder-stream bytes (RFC 9204 §4.4) we owe the peer's encoder:
   /// Insert Count Increment frames acknowledging how many encoder-
@@ -358,7 +363,7 @@ class QpackDecoder {
   /// Maximum number of dynamic-table entries our peer's encoder is
   /// permitted to reference. Derived from `capacity / 32` per
   /// RFC 9204 §3.2.2.
-  int get maxEntries => _dyn.capacity ~/ 32;
+  int get maxEntries => _dyn.maxAllowedCapacity ~/ 32;
 
   /// Total number of insertions our peer's encoder has performed since
   /// the start of the connection.
@@ -397,9 +402,7 @@ class QpackDecoder {
   /// to its QPACK encoder unidi stream. May insert into / resize the
   /// dynamic table.
   void control(Uint8List buf) {
-    if (buf.isEmpty) return;
-    final b = Octets.withSlice(Uint8List.fromList(buf));
-    while (b.cap > 0) {
+    _encoderInstructions.process(buf, (b) {
       final first = b.peekU8();
       if ((first & 0x80) != 0) {
         // 0b1Txxxxxx — Insert with Name Reference. T=1 static, T=0 dyn.
@@ -439,7 +442,7 @@ class QpackDecoder {
         final src = _dyn.lookupRelative(relIdx);
         _insertOrFail(src.name, src.value);
       }
-    }
+    }, maxPendingBytes: 4 * _dyn.maxAllowedCapacity + 32);
   }
 
   void _insertOrFail(Uint8List name, Uint8List value) {
@@ -679,6 +682,35 @@ class _DynamicTable {
   }
   final e = staticDecodeTable[idx];
   return (e.name, e.value);
+}
+
+class _InstructionBuffer {
+  Uint8List _pending = Uint8List(0);
+
+  void process(Uint8List chunk, void Function(Octets) decode,
+      {required int maxPendingBytes}) {
+    if (chunk.isEmpty) return;
+    final data = Uint8List(_pending.length + chunk.length)
+      ..setRange(0, _pending.length, _pending)
+      ..setRange(_pending.length, _pending.length + chunk.length, chunk);
+    _pending = Uint8List(0);
+    final cursor = Octets.withSlice(data);
+    while (cursor.cap > 0) {
+      final start = cursor.off;
+      try {
+        decode(cursor);
+      } on Object catch (error) {
+        if (error != QpackError.bufferTooShort && error is! BufferTooShortError) {
+          rethrow;
+        }
+        if (data.length - start > maxPendingBytes) {
+          throw QpackError.decompressionFailed;
+        }
+        _pending = Uint8List.fromList(Uint8List.sublistView(data, start));
+        return;
+      }
+    }
+  }
 }
 
 int _shrinkLeft(int left, int by) {

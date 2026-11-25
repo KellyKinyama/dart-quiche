@@ -10,12 +10,71 @@
 import 'dart:typed_data';
 
 import 'package:dart_quiche/src/h3_header.dart';
+import 'package:dart_quiche/src/octets.dart';
 import 'package:dart_quiche/src/qpack.dart';
 import 'package:test/test.dart';
 
 Uint8List _b(String s) => Uint8List.fromList(s.codeUnits);
 
 void main() {
+  test('oversized unfinished decoder integer is rejected', () {
+    final encoder = QpackEncoder();
+    for (var index = 0; index < 16; index++) {
+      encoder.decoderStream(Uint8List.fromList([0xff]));
+    }
+    expect(() => encoder.decoderStream(Uint8List.fromList([0xff])),
+        throwsA(QpackError.decompressionFailed));
+  });
+
+  test('decoder instructions survive fragmented variable-length integers', () {
+    final storage = Uint8List(64);
+    final out = Octets.withSlice(storage);
+    encodeInt(1024, 0x80, 7, out);
+    encodeInt(1024, 0x40, 6, out);
+    encodeInt(1024, 0, 6, out);
+    final instructions = Uint8List.sublistView(storage, 0, out.off);
+    for (var split = 0; split <= instructions.length; split++) {
+      final encoder = QpackEncoder();
+      encoder.decoderStream(Uint8List.sublistView(instructions, 0, split));
+      encoder.decoderStream(Uint8List.sublistView(instructions, split));
+    }
+    final encoder = QpackEncoder();
+    for (final byte in instructions) {
+      encoder.decoderStream(Uint8List.fromList([byte]));
+    }
+  });
+
+  test('explicit negotiated maximum is used with a smaller active table', () {
+    final enc = QpackEncoder()..setCapacity(64, maxCapacity: 1024);
+    final dec = QpackDecoder()..setMaxCapacity(1024);
+    dec.control(enc.takeEncoderStream());
+    for (var index = 0; index < 5; index++) {
+      enc.insertLiteral(_b('x-trace'), _b('$index'));
+      dec.control(enc.takeEncoderStream());
+    }
+    final out = Uint8List(256);
+    final length = enc.encode([H3Header(_b('x-trace'), _b('4'))], out);
+    expect(out[0], 6);
+    expect(dec.decode(Uint8List.sublistView(out, 0, length), 1024).single.value,
+        orderedEquals(_b('4')));
+  });
+
+  test('required insert count retains the negotiated maximum after shrinking', () {
+    final enc = QpackEncoder()..setCapacity(1024);
+    enc.setCapacity(64);
+    final dec = QpackDecoder()..setMaxCapacity(1024);
+    dec.control(enc.takeEncoderStream());
+    for (var index = 0; index < 5; index++) {
+      enc.insertLiteral(_b('x-trace'), _b('$index'));
+      dec.control(enc.takeEncoderStream());
+    }
+    final out = Uint8List(256);
+    final length = enc.encode([H3Header(_b('x-trace'), _b('4'))], out);
+    expect(out[0], 6);
+    final decoded = dec.decode(Uint8List.sublistView(out, 0, length), 1024);
+    expect(decoded.single.value, orderedEquals(_b('4')));
+  });
+
   test('setCapacity emits a Set Dynamic Table Capacity instruction', () {
     final enc = QpackEncoder();
     enc.setCapacity(1024);

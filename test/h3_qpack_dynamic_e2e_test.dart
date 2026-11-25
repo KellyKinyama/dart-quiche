@@ -75,6 +75,45 @@ List<H3Event> _drain(H3Connection h3) {
 }
 
 void main() {
+  test('dynamic insertion survives polling between transport fragments', () {
+    final transport = _handshake();
+    final client = H3Connection.client(transport.client);
+    final server = H3Connection.server(transport.server);
+    H3Connection.pump(transport.client, transport.server);
+    H3Connection.pump(transport.server, transport.client);
+    _drain(client);
+    _drain(server);
+    final request = client.sendRequest([
+      H3Header(_b(':method'), _b('GET')),
+      H3Header(_b(':scheme'), _b('https')),
+      H3Header(_b(':authority'), _b('example.com')),
+      H3Header(_b(':path'), _b('/')),
+    ], fin: true);
+    H3Connection.pump(transport.client, transport.server);
+    _drain(server);
+    final value = Uint8List(2500)..fillRange(0, 2500, 0x78);
+    expect(server.qpackInsertLiteral(_b('x-fragmented'), value), isNotNull);
+    var packets = 0;
+    while (true) {
+      final packet = transport.server.send(Epoch.application);
+      if (packet == null) break;
+      packets++;
+      transport.client.recv(packet);
+      _drain(client);
+      final ack = transport.client.send(Epoch.application);
+      if (ack != null) transport.server.recv(ack);
+    }
+    expect(packets, greaterThan(1));
+    server.sendResponse(request, [
+      H3Header(_b(':status'), _b('200')),
+      H3Header(_b('x-fragmented'), value),
+    ], fin: true);
+    H3Connection.pump(transport.server, transport.client);
+    final received = _drain(client).whereType<H3HeadersEvent>().single;
+    expect(received.headers.last.name, orderedEquals(_b('x-fragmented')));
+    expect(received.headers.last.value, orderedEquals(value));
+  });
+
   test('SETTINGS_QPACK_MAX_TABLE_CAPACITY exchange enables the local '
       'encoder dynamic table', () {
     final h = _handshake();

@@ -21,6 +21,101 @@ Uint8List _bytes(void Function(Octets w) build) {
 }
 
 void main() {
+  test('Huffman names survive bytewise encoder-stream delivery', () {
+    final decoder = QpackDecoder()..setMaxCapacity(1024);
+    final name = _b('x-fragmented-huffman-name');
+    final instructions = _bytes((out) {
+      encodeInt(1024, 0x20, 5, out);
+      encodeStr(name, 0x40, 5, out, lowerCase: false);
+      encodeStr(_b('value'), 0, 7, out, lowerCase: false);
+    });
+    for (final byte in instructions) {
+      decoder.control(Uint8List.fromList([byte]));
+    }
+    final headers = decoder.decode(Uint8List.fromList([2, 0, 0x80]), 1024);
+    expect(headers.single.name, orderedEquals(name));
+    expect(headers.single.value, orderedEquals(_b('value')));
+  });
+
+  test('oversized incomplete encoder instruction is rejected', () {
+    final decoder = QpackDecoder()..setMaxCapacity(64);
+    decoder.control(_bytes((out) => encodeInt(64, 0x20, 5, out)));
+    final incomplete = _bytes((out) {
+      encodeInt(1000, 0x40, 5, out);
+      out.putBytes(Uint8List(300));
+    });
+    expect(() => decoder.control(incomplete),
+        throwsA(QpackError.decompressionFailed));
+    expect(decoder.insertCount, 0);
+  });
+
+  test('encoder instructions survive every transport split point', () {
+    final instructions = _bytes((out) {
+      encodeInt(1024, 0x20, 5, out);
+      final name = _b('x-fragmented-header-name-longer-than-thirty-one-bytes');
+      encodeInt(name.length, 0x40, 5, out);
+      out.putBytes(name);
+      encodeStr(_b('a repeated value for fragmented input'), 0, 7, out,
+          lowerCase: false);
+      encodeInt(0, 0x80, 6, out);
+      encodeStr(_b('second value'), 0, 7, out, lowerCase: false);
+      encodeInt(25, 0xc0, 6, out);
+      encodeStr(_b('wss'), 0, 7, out, lowerCase: false);
+      encodeInt(0, 0, 5, out);
+    });
+    for (var split = 0; split <= instructions.length; split++) {
+      final decoder = QpackDecoder()..setMaxCapacity(1024);
+      decoder.control(Uint8List.sublistView(instructions, 0, split));
+      decoder.control(Uint8List.sublistView(instructions, split));
+      expect(decoder.capacity, 1024, reason: 'split at $split');
+      expect(decoder.insertCount, 4, reason: 'split at $split');
+      expect(decoder.takeDecoderStream(), orderedEquals([4]));
+      final headers = decoder.decode(Uint8List.fromList([5, 0, 0x80]), 1024);
+      expect(headers.single.name, orderedEquals(_b(':status')));
+      expect(headers.single.value, orderedEquals(_b('wss')));
+    }
+  });
+
+  test('encoder instructions commit once when delivered byte by byte', () {
+    final decoder = QpackDecoder()..setMaxCapacity(1024);
+    final instructions = _bytes((out) {
+      encodeInt(1024, 0x20, 5, out);
+      encodeInt(1, 0x40, 5, out);
+      out.putBytes(_b('x'));
+      encodeStr(_b('fragmented'), 0, 7, out, lowerCase: false);
+    });
+    for (final byte in instructions) {
+      decoder.control(Uint8List.fromList([byte]));
+    }
+    expect(decoder.insertCount, 1);
+    expect(decoder.takeDecoderStream(), orderedEquals([1]));
+    expect(decoder.takeDecoderStream(), isEmpty);
+  });
+
+  test('fragmented malformed Huffman input is still rejected', () {
+    final decoder = QpackDecoder()..setMaxCapacity(1024);
+    decoder.control(_bytes((out) => encodeInt(1024, 0x20, 5, out)));
+    decoder.control(Uint8List.fromList([0x41, 0x78, 0x81]));
+    expect(() => decoder.control(Uint8List.fromList([0xff])),
+        throwsA(QpackError.invalidHuffmanEncoding));
+    expect(decoder.insertCount, 0);
+  });
+
+  test('required insert count uses maximum rather than active capacity', () {
+    final decoder = QpackDecoder()..setMaxCapacity(1024);
+    decoder.control(_bytes((out) => encodeInt(64, 0x20, 5, out)));
+    for (var index = 0; index < 5; index++) {
+      decoder.control(_bytes((out) {
+        encodeInt(7, 0x40, 5, out);
+        out.putBytes(_b('x-trace'));
+        encodeStr(_b('$index'), 0, 7, out, lowerCase: false);
+      }));
+    }
+    expect(decoder.maxEntries, 32);
+    final block = Uint8List.fromList([6, 0, 0x80]);
+    expect(decoder.decode(block, 1024).single.value, orderedEquals(_b('4')));
+  });
+
   test('Set Dynamic Table Capacity grows the table', () {
     final d = QpackDecoder()..setMaxCapacity(4096);
     expect(d.capacity, 0);
@@ -96,7 +191,7 @@ void main() {
       }),
     );
     expect(d.insertCount, 2);
-    expect(d.maxEntries, 1024 ~/ 32);
+    expect(d.maxEntries, 4096 ~/ 32);
 
     // Build a header block referencing both dynamic entries.
     final maxEntries = d.maxEntries;

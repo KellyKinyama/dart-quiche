@@ -867,7 +867,7 @@ class H3Connection {
               final cap = peerCap < _ourQpackMaxCapacity
                   ? peerCap
                   : _ourQpackMaxCapacity;
-              _qpackEnc.setCapacity(cap);
+              _qpackEnc.setCapacity(cap, maxCapacity: peerCap);
             }
             if ((f.h3Datagram ?? 0) == 1) {
               _peerH3DatagramEnabled = true;
