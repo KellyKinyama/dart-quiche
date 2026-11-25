@@ -10,7 +10,6 @@ import 'dart:typed_data';
 
 import 'package:dart_quiche/dart_quiche.dart';
 import 'package:dart_quiche/src/handshake_keys.dart';
-import 'package:dart_quiche/src/tls_handshake.dart';
 import 'package:test/test.dart';
 
 import '_packet_test_helpers.dart';
