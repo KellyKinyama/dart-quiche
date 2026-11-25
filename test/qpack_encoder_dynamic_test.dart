@@ -17,6 +17,71 @@ import 'package:test/test.dart';
 Uint8List _b(String s) => Uint8List.fromList(s.codeUnits);
 
 void main() {
+  test('unacknowledged inserts cannot be evicted even without references', () {
+    final encoder = QpackEncoder()..setCapacity(64);
+    expect(encoder.insertLiteral(_b('x'), _b('a')), 0);
+    encoder.takeEncoderStream();
+    expect(encoder.insertLiteral(_b('y'), _b('b')), isNull);
+    expect(encoder.insertCount, 1);
+    expect(encoder.takeEncoderStream(), isEmpty);
+    encoder.decoderStream(Uint8List.fromList([1]));
+    expect(encoder.insertLiteral(_b('y'), _b('b')), 1);
+  });
+
+  test('entries stay pinned until all referencing sections are released', () {
+    final encoder = QpackEncoder()..setCapacity(64);
+    encoder.insertLiteral(_b('x'), _b('a'));
+    encoder.decoderStream(Uint8List.fromList([1]));
+    for (final streamId in [4, 8]) {
+      encoder.encode([H3Header(_b('x'), _b('a'))], Uint8List(256), streamId: streamId);
+    }
+    expect(encoder.insertLiteral(_b('y'), _b('b')), isNull);
+    encoder.decoderStream(Uint8List.fromList([0x84]));
+    expect(encoder.insertLiteral(_b('y'), _b('b')), isNull);
+    encoder.decoderStream(Uint8List.fromList([0x48]));
+    expect(encoder.insertLiteral(_b('y'), _b('b')), 1);
+  });
+
+  test('dynamic name references prevent eviction until acknowledged', () {
+    final encoder = QpackEncoder()..setCapacity(64);
+    encoder.insertLiteral(_b('x'), _b('a'));
+    encoder.decoderStream(Uint8List.fromList([1]));
+    encoder.encode([H3Header(_b('x'), _b('different'))], Uint8List(256), streamId: 4);
+    expect(encoder.insertLiteral(_b('y'), _b('b')), isNull);
+    encoder.decoderStream(Uint8List.fromList([0x84]));
+    expect(encoder.insertLiteral(_b('y'), _b('b')), 1);
+  });
+
+  test('failed multi-entry eviction leaves earlier entries intact', () {
+    final encoder = QpackEncoder()..setCapacity(128);
+    for (final name in ['x', 'y', 'z']) {
+      encoder.insertLiteral(_b(name), _b('a'));
+    }
+    encoder.decoderStream(Uint8List.fromList([3]));
+    encoder.encode([H3Header(_b('y'), _b('a'))], Uint8List(256), streamId: 4);
+    encoder.takeEncoderStream();
+    expect(encoder.insertLiteral(_b('large'), Uint8List(40)), isNull);
+    expect(encoder.insertCount, 3);
+    expect(encoder.takeEncoderStream(), isEmpty);
+    final out = Uint8List(256);
+    encoder.encode([H3Header(_b('x'), _b('a'))], out, streamId: 8);
+    expect(out[0], 2);
+  });
+
+  test('capacity reduction cannot evict pinned entries', () {
+    final encoder = QpackEncoder()..setCapacity(128);
+    encoder.insertLiteral(_b('x'), _b('a'));
+    encoder.decoderStream(Uint8List.fromList([1]));
+    encoder.encode([H3Header(_b('x'), _b('a'))], Uint8List(256), streamId: 4);
+    encoder.takeEncoderStream();
+    expect(() => encoder.setCapacity(0), throwsA(QpackError.dynamicTableTooSmall));
+    expect(encoder.capacity, 128);
+    expect(encoder.takeEncoderStream(), isEmpty);
+    encoder.decoderStream(Uint8List.fromList([0x84]));
+    encoder.setCapacity(0);
+    expect(encoder.capacity, 0);
+  });
+
   test('section acknowledgments advance known count in FIFO order', () {
     final encoder = QpackEncoder()..setCapacity(1024);
     encoder.insertLiteral(_b('x-first'), _b('a'));
@@ -101,6 +166,7 @@ void main() {
     for (var index = 0; index < 5; index++) {
       enc.insertLiteral(_b('x-trace'), _b('$index'));
       dec.control(enc.takeEncoderStream());
+      enc.decoderStream(dec.takeDecoderStream());
     }
     final out = Uint8List(256);
     final length = enc.encode([H3Header(_b('x-trace'), _b('4'))], out);
@@ -117,6 +183,7 @@ void main() {
     for (var index = 0; index < 5; index++) {
       enc.insertLiteral(_b('x-trace'), _b('$index'));
       dec.control(enc.takeEncoderStream());
+      enc.decoderStream(dec.takeDecoderStream());
     }
     final out = Uint8List(256);
     final length = enc.encode([H3Header(_b('x-trace'), _b('4'))], out);

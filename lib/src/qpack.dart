@@ -95,8 +95,8 @@ class QpackEncoder {
     final maximum = maxCapacity ??
         (v > _dyn.maxAllowedCapacity ? v : _dyn.maxAllowedCapacity);
     if (v > maximum) throw QpackError.dynamicTableTooSmall;
+    _dyn.setCapacity(v, canEvict: _canEvict);
     _dyn.maxAllowedCapacity = maximum;
-    _dyn.setCapacity(v);
     final tmp = Uint8List(16);
     final w = Octets.withSlice(tmp);
     encodeInt(v, 0x20, 5, w);
@@ -110,7 +110,7 @@ class QpackEncoder {
   /// encoder stream. Returns the entry's absolute index, or null if
   /// the entry alone would exceed the current capacity.
   int? insertLiteral(Uint8List name, Uint8List value) {
-    if (!_dyn.insert(name, value)) return null;
+    if (!_dyn.insert(name, value, canEvict: _canEvict)) return null;
     final tmp = Uint8List(16 + name.length + value.length);
     final w = Octets.withSlice(tmp);
     // 0b01_H_xxxxx with H=0 (raw name); prefix-5 length, then bytes.
@@ -121,6 +121,16 @@ class QpackEncoder {
       _encoderStream.add(tmp[i]);
     }
     return _dyn.insertCount - 1;
+  }
+
+  bool _canEvict(int absoluteIndex) {
+    if (absoluteIndex >= _knownReceivedCount) return false;
+    for (final sections in _outstandingSections.values) {
+      for (final section in sections) {
+        if (section.references.contains(absoluteIndex)) return false;
+      }
+    }
+    return true;
   }
 
   /// Consume bytes the peer wrote on its QPACK decoder stream
@@ -647,7 +657,8 @@ class _DynamicTable {
   /// `_droppedCount + _entries.length`.
   int get insertCount => _droppedCount + _entries.length;
 
-  void setCapacity(int newCap) {
+  void setCapacity(int newCap, {bool Function(int)? canEvict}) {
+    if (!_canFit(0, newCap, canEvict)) throw QpackError.dynamicTableTooSmall;
     capacity = newCap;
     _evictToFit();
   }
@@ -655,12 +666,23 @@ class _DynamicTable {
   /// Insert a new entry at the head. Returns false if the entry alone
   /// would exceed the capacity (RFC 9204 §3.2.1: the encoder MUST NOT
   /// insert an entry that exceeds capacity).
-  bool insert(Uint8List name, Uint8List value) {
+  bool insert(Uint8List name, Uint8List value, {bool Function(int)? canEvict}) {
     final entry = _DynEntry(name, value);
-    if (entry.size > capacity) return false;
+    if (!_canFit(entry.size, capacity, canEvict)) return false;
     _entries.add(entry);
     _size += entry.size;
     _evictToFit();
+    return true;
+  }
+
+  bool _canFit(int additionalSize, int limit, bool Function(int)? canEvict) {
+    if (additionalSize > limit) return false;
+    var requiredSize = _size + additionalSize;
+    for (var index = 0; requiredSize > limit; index++) {
+      if (index >= _entries.length) return false;
+      if (canEvict != null && !canEvict(_droppedCount + index)) return false;
+      requiredSize -= _entries[index].size;
+    }
     return true;
   }
 
