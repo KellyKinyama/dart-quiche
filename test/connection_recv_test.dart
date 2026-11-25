@@ -15,6 +15,32 @@ import 'package:test/test.dart';
 
 import '_packet_test_helpers.dart';
 
+({Connection conn, PktNumSpaceMap senderSpaces, Uint8List dcid})
+_applicationPair() {
+  final clientKp = KeyPair.generate();
+  final serverKp = KeyPair.generate();
+  final shared = x25519ShareSecret(
+    privateKey: clientKp.privateKeyBytes,
+    publicKey: serverKp.publicKeyBytes,
+  );
+  final secrets = HandshakeSecrets.derive(
+    sharedSecret: shared,
+    transcriptHashAfterServerHello: HandshakeSecrets.transcriptHash(
+      Uint8List.fromList(const [0xaa, 0xbb]),
+    ),
+    transcriptHashAfterServerFinished: HandshakeSecrets.transcriptHash(
+      Uint8List.fromList(const [0xaa, 0xbb, 0xcc]),
+    ),
+  );
+  final dcid = Uint8List.fromList(const [0x90, 0x91, 0x92, 0x93]);
+  final senderSpaces = PktNumSpaceMap()
+    ..installApplicationKeys(secrets, isServer: false);
+  final conn = Connection(localCid: dcid, isServer: true)
+    ..peerCid = Uint8List.fromList(const [0x10, 0x20, 0x30, 0x40])
+    ..spaces.installApplicationKeys(secrets, isServer: true);
+  return (conn: conn, senderSpaces: senderSpaces, dcid: dcid);
+}
+
 void main() {
   test(
     'Connection.recv decrypts Initial(CH) and stages it on cryptoStream',
@@ -138,5 +164,61 @@ void main() {
     final space = conn.spaces.spaces(Epoch.application);
     expect(space.largestRxPktNum, 0);
     expect(space.ackElicited, isTrue);
+  });
+
+  test('Connection.recv rejects a peer stream beyond advertised credit', () {
+    final pair = _applicationPair();
+    final wire = buildShortHeaderPacket(
+      dcid: pair.dcid,
+      pn: 0,
+      pnLen: 2,
+      seal: pair.senderSpaces.crypto(Epoch.application).cryptoSeal!,
+      frame: StreamFrame(
+        streamId:
+            512, // Client bidi stream sequence 128: one over the 128 limit.
+        data: RangeBuf.from(Uint8List.fromList([0x61]), 0, false),
+      ),
+    );
+
+    expect(() => pair.conn.recv(wire), throwsA(equals(QuicError.streamLimit)));
+  });
+
+  test('Connection.streamSend rejects local streams beyond peer credit', () {
+    final pair = _applicationPair()..conn.setPeerInitialStreamLimits(bidi: 128);
+    pair.conn.streamSend(509, Uint8List.fromList([0x61]));
+
+    expect(
+      () => pair.conn.streamSend(513, Uint8List.fromList([0x62])),
+      throwsA(equals(QuicError.streamLimit)),
+    );
+  });
+
+  test('late STREAM on a collected peer stream does not recreate it', () {
+    final pair = _applicationPair();
+    Uint8List packet(int pn, Uint8List data, int offset, bool fin) =>
+        buildShortHeaderPacket(
+          dcid: pair.dcid,
+          pn: pn,
+          pnLen: 2,
+          seal: pair.senderSpaces.crypto(Epoch.application).cryptoSeal!,
+          frame: StreamFrame(
+            streamId: 2, // Peer-initiated unidirectional stream.
+            data: RangeBuf.from(data, offset, fin),
+          ),
+        );
+
+    pair.conn.recv(
+      packet(0, Uint8List.fromList([0x64, 0x6f, 0x6e, 0x65]), 0, true),
+    );
+    expect(pair.conn.streamIds, contains(2));
+    expect(pair.conn.streamRecv(2, Uint8List(8)), (4, true));
+    pair.conn.send(Epoch.application); // Collect the completed stream.
+    expect(pair.conn.streamIds, isNot(contains(2)));
+
+    pair.conn.recv(
+      packet(1, Uint8List.fromList([0x6c, 0x61, 0x74, 0x65]), 4, false),
+    );
+    expect(pair.conn.streamIds, isNot(contains(2)));
+    expect(pair.conn.streamRecv(2, Uint8List(16)), (0, false));
   });
 }

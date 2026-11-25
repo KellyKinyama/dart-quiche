@@ -28,6 +28,7 @@ import 'pkt_num_space_map.dart';
 import 'pmtud.dart';
 import 'pacer.dart';
 import 'range_buf.dart';
+import 'ranges.dart';
 import 'recovery_config.dart';
 import 'sent.dart';
 import 'stream.dart';
@@ -98,10 +99,10 @@ class Connection {
   Uint8List? peerCid;
 
   /// Application streams keyed by stream id. Created lazily on first
-  /// touch from either direction — stream-limit enforcement, MAX_STREAMS
-  /// negotiation, and priority scheduling are deliberately out of scope
-  /// for this minimal cut.
+  /// touch from either direction. Completed stream sequence ranges are kept
+  /// separately so late frames cannot recreate collected streams.
   final Map<int, Stream> _streams = {};
+  final Map<int, RangeSet> _collectedStreamSequences = {};
 
   /// Round-robin cursor over flushable application streams. `send()`
   /// starts its scan from this index so consecutive packets give each
@@ -191,8 +192,8 @@ class Connection {
 
   /// Largest cumulative count of bidi/uni streams the peer has
   /// allowed us to open (RFC 9000 §4.6). Updated by inbound
-  /// MAX_STREAMS_BIDI / MAX_STREAMS_UNI frames. Currently
-  /// informational — [streamSend] does not yet enforce these caps.
+  /// MAX_STREAMS_BIDI / MAX_STREAMS_UNI frames and enforced when opening
+  /// local streams after peer transport limits are known.
   int _peerMaxStreamsBidi = 0;
   int _peerMaxStreamsUni = 0;
 
@@ -210,6 +211,7 @@ class Connection {
   /// `max((id >> 2) + 1)` over peer-initiated streams of each type.
   int _peerBidiOpened = 0;
   int _peerUniOpened = 0;
+  bool _peerStreamLimitsReceived = false;
 
   /// Initial per-type stream grant (kept in lock-step with the handshake
   /// transport parameters) and the headroom/step used to replenish it.
@@ -813,6 +815,7 @@ class Connection {
       if (frame is CryptoFrame) {
         cc.cryptoStream.recv.write(frame.data);
       } else if (frame is StreamFrame) {
+        if (_isCollectedStream(frame.streamId)) continue;
         _getOrCreateStream(frame.streamId).recv.write(frame.data);
       } else if (frame is AckFrame) {
         _onAckFrame(epoch, frame);
@@ -823,6 +826,7 @@ class Connection {
       } else if (frame is ResetStreamFrame) {
         // RFC 9000 §3.2: incoming RESET_STREAM closes the receive
         // half abruptly with the peer-declared final size.
+        if (_isCollectedStream(frame.streamId)) continue;
         final s = _getOrCreateStream(frame.streamId);
         s.recv.reset(frame.errorCode, frame.finalSize);
       } else if (frame is StopSendingFrame) {
@@ -883,10 +887,12 @@ class Connection {
       } else if (frame is MaxStreamsBidiFrame) {
         // RFC 9000 §4.6: monotonically-increasing cap on the number
         // of bidi streams we may initiate.
+        _peerStreamLimitsReceived = true;
         if (frame.max > _peerMaxStreamsBidi) {
           _peerMaxStreamsBidi = frame.max;
         }
       } else if (frame is MaxStreamsUniFrame) {
+        _peerStreamLimitsReceived = true;
         if (frame.max > _peerMaxStreamsUni) {
           _peerMaxStreamsUni = frame.max;
         }
@@ -1719,16 +1725,43 @@ class Connection {
   /// a single outgoing packet. Bounds frame-overhead amplification.
   static const int _maxStreamFramesPerPacket = 8;
 
-  /// Returns the [Stream] for [id], creating it on first touch with
-  /// large default flow-control windows. The bidi/local hints are
-  /// derived from the standard QUIC stream-id encoding but do not yet
-  /// enforce any limits.
-  Stream _getOrCreateStream(int id) {
-    final existing = _streams[id];
-    if (existing != null) return existing;
+  int _streamClass(int id) {
     final isClientInitiated = (id & 0x1) == 0;
     final isLocal = isClientInitiated == !isServer;
     final bidi = (id & 0x2) == 0;
+    return (isLocal ? 0 : 2) | (bidi ? 0 : 1);
+  }
+
+  bool _isCollectedStream(int id) =>
+      _collectedStreamSequences[_streamClass(id)]?.contains(id >> 2) ?? false;
+
+  void _rememberCollectedStream(int id) {
+    final sequences = _collectedStreamSequences.putIfAbsent(
+      _streamClass(id),
+      RangeSet.new,
+    );
+    final sequence = id >> 2;
+    sequences.insert(sequence, sequence + 1);
+  }
+
+  /// Returns the [Stream] for [id], enforcing stream credit on first creation.
+  Stream _getOrCreateStream(int id) {
+    final existing = _streams[id];
+    if (existing != null) return existing;
+    if (_isCollectedStream(id)) throw QuicError.done;
+    final isClientInitiated = (id & 0x1) == 0;
+    final isLocal = isClientInitiated == !isServer;
+    final bidi = (id & 0x2) == 0;
+    final opened = (id >> 2) + 1;
+    if (isLocal) {
+      if (_peerStreamLimitsReceived) {
+        final limit = bidi ? _peerMaxStreamsBidi : _peerMaxStreamsUni;
+        if (opened > limit) throw QuicError.streamLimit;
+      }
+    } else {
+      final limit = bidi ? _localMaxStreamsBidi : _localMaxStreamsUni;
+      if (opened > limit) throw QuicError.streamLimit;
+    }
     // Derive the per-stream send credit from the peer's transport
     // parameters once they have been ingested. Until then (e.g. tests
     // that bypass the TLS driver) fall back to the legacy default so
@@ -1757,7 +1790,6 @@ class Connection {
     // Track how many streams the peer has opened so [send] can replenish
     // MAX_STREAMS credit before the peer exhausts it (RFC 9000 §4.6).
     if (!isLocal) {
-      final opened = (id >> 2) + 1;
       if (bidi) {
         if (opened > _peerBidiOpened) _peerBidiOpened = opened;
       } else {
@@ -1786,6 +1818,7 @@ class Connection {
     if (done == null) return 0;
     for (final id in done) {
       _streams.remove(id);
+      _rememberCollectedStream(id);
     }
     return done.length;
   }
@@ -2124,6 +2157,7 @@ class Connection {
   /// decoded. Values that would lower an already-known limit are
   /// ignored.
   void setPeerInitialStreamLimits({int? bidi, int? uni}) {
+    if (bidi != null || uni != null) _peerStreamLimitsReceived = true;
     if (bidi != null) {
       _peerMaxStreamsBidi = bidi;
     }
