@@ -123,15 +123,11 @@ class Connection {
   /// growth from that path.
   int _sentTotal = 0;
 
-  /// Connection-level receive flow control (RFC 9000 §4.1). Tracks
-  /// total bytes the application has drained off all streams and
-  /// triggers a MAX_DATA frame once the remaining window drops below
-  /// half. Defaults to 16 MiB which matches `_appStreamMaxData`.
-  final FlowControl _localFc = FlowControl(
-    maxData: 16 * 1024 * 1024,
-    window: 16 * 1024 * 1024,
-    maxWindow: 16 * 1024 * 1024,
-  );
+  /// Bytes charged against connection receive credit by per-stream high offsets.
+  int _receivedTotal = 0;
+
+  /// Connection-level receive credit and MAX_DATA replenishment state.
+  final FlowControl _localFc;
 
   /// Pending CONNECTION_CLOSE / CONNECTION_CLOSE-app frame queued by
   /// [close]. RFC 9000 §10.2: while in the closing state we emit a
@@ -418,11 +414,17 @@ class Connection {
     Pmtud? pmtud,
     Pacer? pacer,
     int maxSendUdpPayload = 1500,
+    int initialMaxData = defaultInitialMaxData,
     this.discoverPmtu = false,
     this.tokenIssuer,
     Uint8List? initialToken,
     this.qlog,
-  }) : spaces = spaces ?? PktNumSpaceMap(),
+  }) : _localFc = FlowControl(
+               maxData: initialMaxData,
+               window: initialMaxData,
+               maxWindow: _appStreamMaxData,
+             ),
+             spaces = spaces ?? PktNumSpaceMap(),
        recovery = recovery ?? LegacyRecovery.fromConfig(const RecoveryConfig()),
        pmtud = pmtud ?? Pmtud(maxSendUdpPayload),
        pacer = pacer ?? Pacer(),
@@ -816,7 +818,20 @@ class Connection {
         cc.cryptoStream.recv.write(frame.data);
       } else if (frame is StreamFrame) {
         if (_isCollectedStream(frame.streamId)) continue;
-        _getOrCreateStream(frame.streamId).recv.write(frame.data);
+        final stream = _getOrCreateStream(frame.streamId);
+        final oldMax = stream.recv.maxOff;
+        if (frame.data.maxOff > stream.recv.maxData()) {
+          throw QuicError.flowControl;
+        }
+        final nextMax = frame.data.isEmpty && !frame.data.fin
+            ? oldMax
+            : (frame.data.maxOff > oldMax ? frame.data.maxOff : oldMax);
+        final growth = nextMax - oldMax;
+        if (_receivedTotal + growth > _localFc.maxData) {
+          throw QuicError.flowControl;
+        }
+        stream.recv.write(frame.data);
+        _receivedTotal += growth;
       } else if (frame is AckFrame) {
         _onAckFrame(epoch, frame);
       } else if (frame is HandshakeDoneFrame) {
@@ -828,7 +843,16 @@ class Connection {
         // half abruptly with the peer-declared final size.
         if (_isCollectedStream(frame.streamId)) continue;
         final s = _getOrCreateStream(frame.streamId);
-        s.recv.reset(frame.errorCode, frame.finalSize);
+        if (frame.finalSize > s.recv.maxData()) throw QuicError.flowControl;
+        final growth = frame.finalSize > s.recv.maxOff
+            ? frame.finalSize - s.recv.maxOff
+            : 0;
+        if (_receivedTotal + growth > _localFc.maxData) {
+          throw QuicError.flowControl;
+        }
+        final reset = s.recv.reset(frame.errorCode, frame.finalSize);
+        _receivedTotal += growth;
+        _localFc.addConsumed(reset.consumedFlowcontrol);
       } else if (frame is StopSendingFrame) {
         // RFC 9000 §3.5: peer no longer wants our data. Stop the
         // send buffer and queue a matching RESET_STREAM back so the

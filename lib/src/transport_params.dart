@@ -37,6 +37,9 @@ import 'packet.dart';
 /// QUIC stream-id ceiling for `initial_max_streams_*` (RFC 9000 §4.6).
 const int maxStreamId = 1 << 60;
 
+/// Default connection receive credit advertised in `initial_max_data`.
+const int defaultInitialMaxData = 1 << 20;
+
 /// An unrecognised transport parameter preserved during decode.
 class UnknownTransportParameter {
   final int id;

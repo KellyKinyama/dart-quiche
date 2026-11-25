@@ -15,7 +15,7 @@ import 'package:test/test.dart';
 import '_packet_test_helpers.dart';
 
 ({Connection conn, PktNumSpaceMap senderSpaces, Uint8List dcid})
-_applicationPair() {
+_applicationPair({int initialMaxData = 1 << 20}) {
   final clientKp = KeyPair.generate();
   final serverKp = KeyPair.generate();
   final shared = x25519ShareSecret(
@@ -34,9 +34,10 @@ _applicationPair() {
   final dcid = Uint8List.fromList(const [0x90, 0x91, 0x92, 0x93]);
   final senderSpaces = PktNumSpaceMap()
     ..installApplicationKeys(secrets, isServer: false);
-  final conn = Connection(localCid: dcid, isServer: true)
-    ..peerCid = Uint8List.fromList(const [0x10, 0x20, 0x30, 0x40])
-    ..spaces.installApplicationKeys(secrets, isServer: true);
+  final conn =
+      Connection(localCid: dcid, isServer: true, initialMaxData: initialMaxData)
+        ..peerCid = Uint8List.fromList(const [0x10, 0x20, 0x30, 0x40])
+        ..spaces.installApplicationKeys(secrets, isServer: true);
   return (conn: conn, senderSpaces: senderSpaces, dcid: dcid);
 }
 
@@ -219,5 +220,113 @@ void main() {
     );
     expect(pair.conn.streamIds, isNot(contains(2)));
     expect(pair.conn.streamRecv(2, Uint8List(16)), (0, false));
+  });
+
+  test('connection receive credit sums stream high-water growth', () {
+    final pair = _applicationPair(initialMaxData: 1000);
+    Uint8List streamPacket(
+      int packetNumber,
+      int streamId,
+      int offset,
+      int size,
+    ) => buildShortHeaderPacket(
+      dcid: pair.dcid,
+      pn: packetNumber,
+      pnLen: 2,
+      seal: pair.senderSpaces.crypto(Epoch.application).cryptoSeal!,
+      frame: StreamFrame(
+        streamId: streamId,
+        data: RangeBuf.from(Uint8List(size), offset, false),
+      ),
+    );
+
+    pair.conn.recv(streamPacket(0, 0, 0, 600));
+    pair.conn.recv(streamPacket(1, 4, 0, 400));
+    expect(
+      () => pair.conn.recv(streamPacket(2, 4, 400, 1)),
+      throwsA(equals(QuicError.flowControl)),
+    );
+  });
+
+  test('RESET_STREAM final size consumes connection receive credit', () {
+    final pair = _applicationPair(initialMaxData: 1000);
+    final sender = pair.senderSpaces.crypto(Epoch.application).cryptoSeal!;
+    pair.conn.recv(
+      buildShortHeaderPacket(
+        dcid: pair.dcid,
+        pn: 0,
+        pnLen: 2,
+        seal: sender,
+        frame: StreamFrame(
+          streamId: 0,
+          data: RangeBuf.from(Uint8List(600), 0, false),
+        ),
+      ),
+    );
+    pair.conn.recv(
+      buildShortHeaderPacket(
+        dcid: pair.dcid,
+        pn: 1,
+        pnLen: 2,
+        seal: sender,
+        frame: const ResetStreamFrame(
+          streamId: 0,
+          errorCode: 0,
+          finalSize: 700,
+        ),
+      ),
+    );
+    expect(
+      () => pair.conn.recv(
+        buildShortHeaderPacket(
+          dcid: pair.dcid,
+          pn: 2,
+          pnLen: 2,
+          seal: sender,
+          frame: StreamFrame(
+            streamId: 4,
+            data: RangeBuf.from(Uint8List(301), 0, false),
+          ),
+        ),
+      ),
+      throwsA(equals(QuicError.flowControl)),
+    );
+  });
+
+  test('reading across streams triggers a cumulative MAX_DATA update', () {
+    final pair = _applicationPair(initialMaxData: 1000);
+    for (final (packetNumber, streamId, size) in const [
+      (0, 0, 600),
+      (1, 4, 400),
+    ]) {
+      pair.conn.recv(
+        buildShortHeaderPacket(
+          dcid: pair.dcid,
+          pn: packetNumber,
+          pnLen: 2,
+          seal: pair.senderSpaces.crypto(Epoch.application).cryptoSeal!,
+          frame: StreamFrame(
+            streamId: streamId,
+            data: RangeBuf.from(Uint8List(size), 0, false),
+          ),
+        ),
+      );
+    }
+    expect(pair.conn.streamRecv(0, Uint8List(600)).$1, 600);
+    expect(pair.conn.streamRecv(4, Uint8List(400)).$1, 400);
+
+    final outbound = pair.conn.send(Epoch.application)!;
+    final decrypted = decryptShortHeaderPacket(
+      wire: outbound,
+      dcidLen: pair.dcid.length,
+      open: pair.senderSpaces.crypto(Epoch.application).cryptoOpen!,
+    );
+    final frames = Octets.withSlice(decrypted.payload);
+    final maxDataFrames = <MaxDataFrame>[];
+    while (frames.cap > 0) {
+      final frame = Frame.fromBytes(frames, PacketType.short);
+      if (frame is MaxDataFrame) maxDataFrames.add(frame);
+    }
+    expect(maxDataFrames, contains(const MaxDataFrame(2000)));
   });
 }

@@ -15,6 +15,7 @@ import '../cipher/cert_utils.dart';
 import '../cipher/fingerprint.dart';
 import '../cipher/hash.dart';
 import 'server_hello.dart';
+import '../../transport_params.dart' show defaultInitialMaxData;
 // import '../hash.dart';
 // import '../hkdf.dart';
 // import '../cipher/x25519.dart';
@@ -222,7 +223,7 @@ Uint8List buildQuicTransportParameters({
     // ----------------------------------------------------------
     // Flow control / stream limits
     // ----------------------------------------------------------
-    ..._tp(tpInitialMaxData, 1 << 20),
+    ..._tp(tpInitialMaxData, defaultInitialMaxData),
     ..._tp(tpInitialMaxStreamDataBidiLocal, 1 << 18),
     ..._tp(tpInitialMaxStreamDataBidiRemote, 1 << 18),
     ..._tp(tpInitialMaxStreamDataUni, 1 << 18),
