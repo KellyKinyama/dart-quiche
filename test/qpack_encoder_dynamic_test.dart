@@ -17,6 +17,46 @@ import 'package:test/test.dart';
 Uint8List _b(String s) => Uint8List.fromList(s.codeUnits);
 
 void main() {
+  test('section acknowledgments advance known count in FIFO order', () {
+    final encoder = QpackEncoder()..setCapacity(1024);
+    encoder.insertLiteral(_b('x-first'), _b('a'));
+    encoder.encode([H3Header(_b('x-first'), _b('a'))], Uint8List(256), streamId: 4);
+    encoder.insertLiteral(_b('x-second'), _b('b'));
+    encoder.encode([H3Header(_b('x-second'), _b('b'))], Uint8List(256), streamId: 4);
+    encoder.decoderStream(Uint8List.fromList([0x84]));
+    expect(encoder.knownReceivedCount, 1);
+    encoder.decoderStream(Uint8List.fromList([0x84]));
+    expect(encoder.knownReceivedCount, 2);
+    expect(() => encoder.decoderStream(Uint8List.fromList([0x84])),
+        throwsA(QpackError.decoderStreamError));
+  });
+
+  test('cancellation releases all sections without acknowledging inserts', () {
+    final encoder = QpackEncoder()..setCapacity(1024);
+    encoder.insertLiteral(_b('x-first'), _b('a'));
+    for (var index = 0; index < 2; index++) {
+      encoder.encode([H3Header(_b('x-first'), _b('a'))], Uint8List(256), streamId: 8);
+    }
+    encoder.decoderStream(Uint8List.fromList([0x48]));
+    expect(encoder.knownReceivedCount, 0);
+    expect(() => encoder.decoderStream(Uint8List.fromList([0x88])),
+        throwsA(QpackError.decoderStreamError));
+  });
+
+  test('insert count increments must be positive and within sent inserts', () {
+    final encoder = QpackEncoder()..setCapacity(1024);
+    encoder.insertLiteral(_b('x-first'), _b('a'));
+    for (final invalid in [0, 2]) {
+      expect(() => encoder.decoderStream(Uint8List.fromList([invalid])),
+          throwsA(QpackError.decoderStreamError));
+      expect(encoder.knownReceivedCount, 0);
+    }
+    encoder.decoderStream(Uint8List.fromList([1]));
+    expect(encoder.knownReceivedCount, 1);
+    expect(() => encoder.decoderStream(Uint8List.fromList([1])),
+        throwsA(QpackError.decoderStreamError));
+  });
+
   test('oversized unfinished decoder integer is rejected', () {
     final encoder = QpackEncoder();
     for (var index = 0; index < 16; index++) {
@@ -31,17 +71,27 @@ void main() {
     final out = Octets.withSlice(storage);
     encodeInt(1024, 0x80, 7, out);
     encodeInt(1024, 0x40, 6, out);
-    encodeInt(1024, 0, 6, out);
+    encodeInt(64, 0, 6, out);
     final instructions = Uint8List.sublistView(storage, 0, out.off);
+    QpackEncoder feedbackEncoder() {
+      final encoder = QpackEncoder()..setCapacity(8192);
+      for (var index = 0; index < 65; index++) {
+        encoder.insertLiteral(_b('x'), _b('$index'));
+      }
+      encoder.encode([H3Header(_b('x'), _b('0'))], Uint8List(256), streamId: 1024);
+      return encoder;
+    }
     for (var split = 0; split <= instructions.length; split++) {
-      final encoder = QpackEncoder();
+      final encoder = feedbackEncoder();
       encoder.decoderStream(Uint8List.sublistView(instructions, 0, split));
       encoder.decoderStream(Uint8List.sublistView(instructions, split));
+      expect(encoder.knownReceivedCount, 65);
     }
-    final encoder = QpackEncoder();
+    final encoder = feedbackEncoder();
     for (final byte in instructions) {
       encoder.decoderStream(Uint8List.fromList([byte]));
     }
+    expect(encoder.knownReceivedCount, 65);
   });
 
   test('explicit negotiated maximum is used with a smaller active table', () {

@@ -180,5 +180,24 @@ void main() {
     expect(received[1].value, orderedEquals(_b('a/b/c')));
     expect(received[2].name, orderedEquals(_b('x-route')));
     expect(received[2].value, orderedEquals(_b('a/b/c')));
+    H3Connection.pump(h.client, h.server);
+    _drain(h3s);
+    final nextRequest = h3c.sendRequest([
+      H3Header(_b(':method'), _b('GET')),
+      H3Header(_b(':scheme'), _b('https')),
+      H3Header(_b(':authority'), _b('example.com')),
+      H3Header(_b(':path'), _b('/again')),
+    ], fin: true);
+    expect(nextRequest, isNot(reqId));
+    H3Connection.pump(h.client, h.server);
+    _drain(h3s);
+    h3s.sendResponse(nextRequest, [
+      H3Header(_b(':status'), _b('200')),
+      H3Header(_b('x-route'), _b('a/b/c')),
+    ], fin: true);
+    H3Connection.pump(h.server, h.client);
+    expect(_drain(h3c).whereType<H3HeadersEvent>().single.streamId, nextRequest);
+    H3Connection.pump(h.client, h.server);
+    _drain(h3s);
   });
 }

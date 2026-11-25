@@ -32,6 +32,7 @@ class QpackError implements Exception {
   static const headerListTooLarge = QpackError._('HeaderListTooLarge');
   static const dynamicTableTooSmall = QpackError._('DynamicTableTooSmall');
   static const decompressionFailed = QpackError._('DecompressionFailed');
+  static const decoderStreamError = QpackError._('DecoderStreamError');
 
   @override
   bool operator ==(Object other) => other is QpackError && other.name == name;
@@ -49,6 +50,8 @@ class QpackEncoder {
   final _DynamicTable _dyn = _DynamicTable();
   final List<int> _encoderStream = <int>[];
   final _InstructionBuffer _decoderInstructions = _InstructionBuffer();
+  final Map<int, List<_OutstandingSection>> _outstandingSections = {};
+  int _knownReceivedCount = 0;
 
   /// How many times each (name, value) pair has been encoded since
   /// construction. Used by [encode] to decide whether to proactively
@@ -71,6 +74,7 @@ class QpackEncoder {
 
   /// Number of insertions we have performed since connection start.
   int get insertCount => _dyn.insertCount;
+  int get knownReceivedCount => _knownReceivedCount;
 
   /// Drain pending encoder-stream bytes (Set Dynamic Table Capacity,
   /// Insert with Literal Name, Insert with Name Reference, Duplicate)
@@ -121,20 +125,33 @@ class QpackEncoder {
 
   /// Consume bytes the peer wrote on its QPACK decoder stream
   /// (Section Acknowledgement, Stream Cancellation, Insert Count
-  /// Increment per RFC 9204 §4.4). Currently parsed but not acted on
-  /// — we do not yet evict against acks.
+  /// Increment per RFC 9204 §4.4), updating outstanding sections and
+  /// the Known Received Count.
   void decoderStream(Uint8List buf) {
     _decoderInstructions.process(buf, (b) {
       final first = b.peekU8();
       if ((first & 0x80) != 0) {
         // 0b1xxxxxxx — Section Acknowledgement, prefix-7 stream id.
-        decodeInt(b, 7);
+        final streamId = decodeInt(b, 7);
+        final sections = _outstandingSections[streamId];
+        if (sections == null || sections.isEmpty) {
+          throw QpackError.decoderStreamError;
+        }
+        final section = sections.removeAt(0);
+        if (sections.isEmpty) _outstandingSections.remove(streamId);
+        if (section.requiredInsertCount > _knownReceivedCount) {
+          _knownReceivedCount = section.requiredInsertCount;
+        }
       } else if ((first & 0x40) != 0) {
         // 0b01xxxxxx — Stream Cancellation, prefix-6 stream id.
-        decodeInt(b, 6);
+        _outstandingSections.remove(decodeInt(b, 6));
       } else {
         // 0b00xxxxxx — Insert Count Increment, prefix-6 increment.
-        decodeInt(b, 6);
+        final increment = decodeInt(b, 6);
+        if (increment <= 0 || increment > _dyn.insertCount - _knownReceivedCount) {
+          throw QpackError.decoderStreamError;
+        }
+        _knownReceivedCount += increment;
       }
     }, maxPendingBytes: 16);
   }
@@ -142,7 +159,7 @@ class QpackEncoder {
   /// Encodes [headers] into [out] starting at offset 0, returning the
   /// number of bytes written. Dynamic-table entries already inserted
   /// via [insertLiteral] are referenced where they match.
-  int encode(List<H3Header> headers, Uint8List out) {
+  int encode(List<H3Header> headers, Uint8List out, {int streamId = 0}) {
     // Proactive dynamic-table insertion (RFC 9204 §2.2). For every
     // header that:
     //   * has no full match in the static table (static-covered pairs
@@ -244,8 +261,24 @@ class QpackEncoder {
           break;
       }
     }
+    if (maxAbsRefPlusOne > 0) {
+      final references = <int>{
+        for (final representation in reps)
+          if (representation.kind == _RepKind.dynIndexed ||
+              representation.kind == _RepKind.dynLiteralName)
+            representation.index,
+      };
+      _outstandingSections.putIfAbsent(streamId, () => []).add(
+          _OutstandingSection(maxAbsRefPlusOne, references));
+    }
     return b.off;
   }
+}
+
+class _OutstandingSection {
+  final int requiredInsertCount;
+  final Set<int> references;
+  const _OutstandingSection(this.requiredInsertCount, this.references);
 }
 
 enum _RepKind {
@@ -357,6 +390,7 @@ class QpackDecoder {
   /// stream inserts we have processed since the last drain.
   final List<int> _decoderStream = <int>[];
   int _pendingIncrementAcks = 0;
+  int _knownReceivedCount = 0;
 
   QpackDecoder();
 
@@ -392,6 +426,7 @@ class QpackDecoder {
         _decoderStream.add(tmp[i]);
       }
       _pendingIncrementAcks = 0;
+      _knownReceivedCount = _dyn.insertCount;
     }
     final out = Uint8List.fromList(_decoderStream);
     _decoderStream.clear();
@@ -454,7 +489,7 @@ class QpackDecoder {
 
   /// Decodes a QPACK header block into a list of headers. [maxSize] bounds
   /// the cumulative `name.length + value.length` across all headers.
-  List<H3Header> decode(Uint8List buf, int maxSize) {
+  List<H3Header> decode(Uint8List buf, int maxSize, {int? streamId}) {
     final b = Octets.withSlice(buf);
     final out = <H3Header>[];
     var left = maxSize;
@@ -545,6 +580,16 @@ class QpackDecoder {
       }
     }
 
+    if (reqInsertCount > 0 && streamId != null) {
+      final feedback = Uint8List(16);
+      final cursor = Octets.withSlice(feedback);
+      encodeInt(streamId, 0x80, 7, cursor);
+      _decoderStream.addAll(Uint8List.sublistView(feedback, 0, cursor.off));
+      if (reqInsertCount > _knownReceivedCount) {
+        _knownReceivedCount = reqInsertCount;
+        _pendingIncrementAcks = _dyn.insertCount - _knownReceivedCount;
+      }
+    }
     return out;
   }
 

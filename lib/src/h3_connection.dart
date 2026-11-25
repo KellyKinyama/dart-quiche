@@ -658,7 +658,7 @@ class H3Connection {
     required bool fin,
   }) {
     final qpackBuf = Uint8List(4096);
-    final headerLen = _qpackEnc.encode(headers, qpackBuf);
+    final headerLen = _qpackEnc.encode(headers, qpackBuf, streamId: streamId);
     final headerBlock = Uint8List.sublistView(qpackBuf, 0, headerLen);
     // Encoder-stream inserts must reach the peer before the header
     // block that references them.
@@ -979,7 +979,8 @@ class H3Connection {
         final frame = parsed.frame;
         final atEnd = parsed.atEnd;
         if (frame is H3HeadersFrame) {
-          final headers = _qpackDec.decode(frame.headerBlock, 1 << 20);
+            final headers = _qpackDec.decode(frame.headerBlock, 1 << 20,
+              streamId: s.id);
           final isTrailer = s.headersDelivered;
           _events.add(
             H3HeadersEvent(s.id, headers, fin: atEnd, trailers: isTrailer),

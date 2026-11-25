@@ -21,6 +21,34 @@ Uint8List _bytes(void Function(Octets w) build) {
 }
 
 void main() {
+  test('static-only and failed field sections emit no acknowledgment', () {
+    final decoder = QpackDecoder();
+    decoder.decode(Uint8List.fromList([0, 0, 0xd9]), 1024, streamId: 4);
+    expect(decoder.takeDecoderStream(), isEmpty);
+    expect(() => decoder.decode(Uint8List.fromList([0, 0, 0xff]), 1024,
+        streamId: 8), throwsA(anything));
+    expect(decoder.takeDecoderStream(), isEmpty);
+  });
+
+  test('section acknowledgment coalesces already acknowledged insert counts', () {
+    final decoder = QpackDecoder()..setMaxCapacity(1024);
+    decoder.control(_bytes((out) {
+      encodeInt(1024, 0x20, 5, out);
+      for (final name in ['x', 'y']) {
+        encodeInt(1, 0x40, 5, out);
+        out.putBytes(_b(name));
+        encodeStr(_b('a'), 0, 7, out, lowerCase: false);
+      }
+    }));
+    decoder.decode(Uint8List.fromList([2, 0, 0x80]), 1024, streamId: 260);
+    final feedback = Octets.withSlice(decoder.takeDecoderStream());
+    expect(feedback.peekU8() & 0x80, 0x80);
+    expect(decodeInt(feedback, 7), 260);
+    expect(decodeInt(feedback, 6), 1);
+    expect(feedback.cap, 0);
+    expect(decoder.takeDecoderStream(), isEmpty);
+  });
+
   test('Huffman names survive bytewise encoder-stream delivery', () {
     final decoder = QpackDecoder()..setMaxCapacity(1024);
     final name = _b('x-fragmented-huffman-name');
