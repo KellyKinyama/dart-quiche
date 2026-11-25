@@ -124,7 +124,7 @@ void main() {
 
       // Push a sizeable chunk of data so that on the receive side the
       // window-trigger threshold can fire after we consume.
-      final big = Uint8List(64 * 1024);
+      final big = Uint8List(defaultInitialMaxStreamData);
       for (var i = 0; i < big.length; i++) {
         big[i] = i & 0xff;
       }
@@ -134,6 +134,8 @@ void main() {
         final p = client.send(Epoch.application);
         if (p == null) break;
         server.recv(p);
+        final ack = server.send(Epoch.application);
+        if (ack != null) client.recv(ack);
       }
 
       // Drain on server side to bump consumed past the threshold.

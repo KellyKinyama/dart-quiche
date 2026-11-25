@@ -147,6 +147,7 @@ void main() {
     // exploit the post-handshake value (1 MiB) and stuff more bytes
     // than that across multiple streams.
     final c = h.client;
+    c.recovery.congestion.congestionWindow = tpInitialMaxData * 4;
     // Open 8 client-bidi streams and write 1<<18 bytes each = 2 MiB
     // total of stream-credit room. The conn credit (peerMaxData) is
     // 1 MiB, so only 1 MiB worth of payload should ever leave.

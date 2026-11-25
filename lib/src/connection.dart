@@ -111,17 +111,13 @@ class Connection {
   int _streamRrCursor = 0;
 
   /// Largest connection-level send credit the peer has granted via
-  /// MAX_DATA. Currently informational — we do not yet enforce a
-  /// connection-level send-window cap.
+  /// MAX_DATA; stream emission is bounded by the remaining unique-offset
+  /// credit under this value.
   int _peerMaxData = 0;
 
-  /// Total payload bytes ever emitted in STREAM frames toward the
-  /// peer. Used to enforce the connection-level flow-control limit
-  /// (`initial_max_data` + subsequent MAX_DATA frames), per
-  /// RFC 9000 §4.1. Counted at emit time; retransmitted offsets are
-  /// re-counted but the per-stream flow-control prevents unbounded
-  /// growth from that path.
+  /// Sum of each stream's highest sent offset; retransmissions reuse credit.
   int _sentTotal = 0;
+  final Map<int, int> _sentStreamHighOffsets = {};
 
   /// Bytes charged against connection receive credit by per-stream high offsets.
   int _receivedTotal = 0;
@@ -1122,7 +1118,27 @@ class Connection {
       return bytes;
     }
 
+    // Reserve one maximum-sized packet; ACK-only stays eligible, and recovery
+    // exposes its PRR/PTO allowance through cwndAvailable().
+    final congestionLimited =
+        recovery.cwndAvailable() < recovery.maxDatagramSize;
     final space = spaces.spaces(epoch);
+    AckFrame? ackFrame;
+    if (space.ackElicited && !space.recvPktNeedAck.isEmpty) {
+      ackFrame = AckFrame(ackDelay: 0, ranges: space.recvPktNeedAck);
+    }
+    final headerBudget = epoch == Epoch.application && !_zeroRttSendActive
+        ? 1 + dcid.length + 4 + 16
+        : dcid.length + localCid.length + (_initialToken?.length ?? 0) + 128;
+    var payloadAvailable = recovery.maxDatagramSize -
+        headerBudget -
+        (ackFrame?.wireLen() ?? 0);
+    bool reserveFrame(Frame frame) {
+      final length = frame.wireLen();
+      if (length > payloadAvailable) return false;
+      payloadAvailable -= length;
+      return true;
+    }
 
     // Stage 0: drain any frames the recovery layer has declared lost
     // since the last call. We don't re-emit them inline — instead we
@@ -1145,9 +1161,12 @@ class Connection {
     // Stage 1: drain whatever CRYPTO bytes are flushable on this epoch.
     CryptoFrame? cryptoFrame;
     final stream = cc.cryptoStream;
-    if (stream.isFlushable()) {
+    if (!congestionLimited && stream.isFlushable() && payloadAvailable > 25) {
       final off = stream.send.offFront();
-      final scratch = Uint8List(_maxCryptoFramePayloadPerPacket);
+      final available = payloadAvailable - 25;
+      final scratch = Uint8List(available < _maxCryptoFramePayloadPerPacket
+          ? available
+          : _maxCryptoFramePayloadPerPacket);
       final (n, _) = stream.send.emit(scratch);
       if (n > 0) {
         cryptoFrame = CryptoFrame(
@@ -1157,21 +1176,18 @@ class Connection {
             false,
           ),
         );
+        reserveFrame(cryptoFrame);
       }
-    }
-
-    // Stage 2: piggy-back an ACK frame if the peer owes one.
-    AckFrame? ackFrame;
-    if (space.ackElicited && !space.recvPktNeedAck.isEmpty) {
-      ackFrame = AckFrame(ackDelay: 0, ranges: space.recvPktNeedAck);
     }
 
     // Stage 2a: drain queued RESET_STREAM / STOP_SENDING control
     // frames the application (or our STOP_SENDING-handler) enqueued.
     final ctrlFrames = <Frame>[];
-    if (epoch == Epoch.application) {
-      ctrlFrames.addAll(_pendingStreamCtrl);
-      _pendingStreamCtrl.clear();
+    if (epoch == Epoch.application && !congestionLimited) {
+      while (_pendingStreamCtrl.isNotEmpty) {
+        if (!reserveFrame(_pendingStreamCtrl.first)) break;
+        ctrlFrames.add(_pendingStreamCtrl.removeAt(0));
+      }
     }
 
     // Stage 2b: emit MAX_STREAM_DATA for every stream whose receive
@@ -1179,39 +1195,55 @@ class Connection {
     // value as we go so the next call doesn't re-emit the same update.
     final fcFrames = <Frame>[];
     if (epoch == Epoch.application) {
-      final now = DateTime.now();
-      // Reclaim fully-closed streams before scanning per-stream windows.
       _collectCompletedStreams();
+    }
+    if (epoch == Epoch.application && !congestionLimited) {
+      final now = DateTime.now();
       for (final s in _streams.values) {
         if (s.recv.almostFull()) {
           final nextMax = s.recv.maxDataNext();
-          fcFrames.add(MaxStreamDataFrame(streamId: s.id, max: nextMax));
-          s.recv.updateMaxData(now);
+          final frame = MaxStreamDataFrame(streamId: s.id, max: nextMax);
+          if (reserveFrame(frame)) {
+            fcFrames.add(frame);
+            s.recv.updateMaxData(now);
+          }
         }
       }
       // Connection-level MAX_DATA (RFC 9000 §4.1) — fires when the
       // aggregate consumed-vs-granted window drops below half.
       if (_localFc.shouldUpdateMaxData()) {
         final next = _localFc.maxDataNext();
-        fcFrames.add(MaxDataFrame(next));
-        _localFc.updateMaxData(now);
+        final frame = MaxDataFrame(next);
+        if (reserveFrame(frame)) {
+          fcFrames.add(frame);
+          _localFc.updateMaxData(now);
+        }
       }
       // Stream-count credit (RFC 9000 §4.6) — raise the per-type limit
       // and emit MAX_STREAMS before the peer runs out, so a long-lived
       // connection can keep opening streams (one bidi stream per request).
       if (_localMaxStreamsBidi - _peerBidiOpened < _streamCreditLowWater) {
-        _localMaxStreamsBidi = _peerBidiOpened + _streamCreditStep;
-        fcFrames.add(MaxStreamsBidiFrame(_localMaxStreamsBidi));
+        final next = _peerBidiOpened + _streamCreditStep;
+        final frame = MaxStreamsBidiFrame(next);
+        if (reserveFrame(frame)) {
+          _localMaxStreamsBidi = next;
+          fcFrames.add(frame);
+        }
       }
       if (_localMaxStreamsUni - _peerUniOpened < _streamCreditLowWater) {
-        _localMaxStreamsUni = _peerUniOpened + _streamCreditStep;
-        fcFrames.add(MaxStreamsUniFrame(_localMaxStreamsUni));
+        final next = _peerUniOpened + _streamCreditStep;
+        final frame = MaxStreamsUniFrame(next);
+        if (reserveFrame(frame)) {
+          _localMaxStreamsUni = next;
+          fcFrames.add(frame);
+        }
       }
       // PATH_RESPONSE echoes (RFC 9000 §8.2.2). These are not
       // ack-eliciting on their own per the spec but we still need to
       // get them on the wire — they piggyback on whatever else this
       // packet carries.
       while (_pendingPathResponses.isNotEmpty) {
+        if (!reserveFrame(PathResponseFrame(_pendingPathResponses.first))) break;
         final data = _pendingPathResponses.removeAt(0);
         fcFrames.add(PathResponseFrame(data));
       }
@@ -1220,8 +1252,9 @@ class Connection {
     // Stage 2c: drain queued DATAGRAM frames (RFC 9221). Only valid
     // on the application epoch.
     final dgramFrames = <DatagramFrame>[];
-    if (epoch == Epoch.application) {
+    if (epoch == Epoch.application && !congestionLimited) {
       while (_dgramSendQueue.isNotEmpty) {
+        if (!reserveFrame(DatagramFrame(_dgramSendQueue.first))) break;
         dgramFrames.add(DatagramFrame(_dgramSendQueue.removeAt(0)));
       }
     }
@@ -1231,8 +1264,10 @@ class Connection {
     HandshakeDoneFrame? hdFrame;
     if (isServer &&
         epoch == Epoch.application &&
+        !congestionLimited &&
         !_handshakeDoneSent &&
-        cc.cryptoSeal != null) {
+        cc.cryptoSeal != null &&
+        reserveFrame(const HandshakeDoneFrame())) {
       hdFrame = const HandshakeDoneFrame();
     }
 
@@ -1240,12 +1275,18 @@ class Connection {
     // \u00a78.1.3) alongside HANDSHAKE_DONE when a tokenIssuer is configured.
     if (isServer &&
         epoch == Epoch.application &&
+        !congestionLimited &&
         !_newTokenEmitted &&
         cc.cryptoSeal != null &&
         tokenIssuer != null) {
       final tok = tokenIssuer!();
       if (tok.isNotEmpty) {
-        ctrlFrames.add(NewTokenFrame(Uint8List.fromList(tok)));
+        final frame = NewTokenFrame(Uint8List.fromList(tok));
+        if (reserveFrame(frame)) {
+          ctrlFrames.add(frame);
+        } else {
+          _pendingStreamCtrl.add(frame);
+        }
         _newTokenEmitted = true;
       }
     }
@@ -1257,7 +1298,9 @@ class Connection {
     // *next* `send()` call starts from a different stream — preventing
     // any one stream from monopolising the wire.
     final streamFrames = <StreamFrame>[];
-    if (epoch == Epoch.application && _streams.isNotEmpty) {
+    if (epoch == Epoch.application &&
+        !congestionLimited &&
+        _streams.isNotEmpty) {
       final ids = _streams.keys.toList()..sort();
       var streamPayloadUsed = 0;
       // Visit every stream exactly once per call, starting from the
@@ -1277,12 +1320,17 @@ class Connection {
         final connCredit = _peerMaxData > 0
             ? (_peerMaxData - _sentTotal)
             : null;
-        if (connCredit != null && connCredit <= 0) break;
-
         final off = s.send.offFront();
         var remaining = _streamFramesPayloadBudget - streamPayloadUsed;
-        if (connCredit != null && connCredit < remaining) {
-          remaining = connCredit;
+        final packetCredit = payloadAvailable - 25;
+        if (packetCredit <= 0) break;
+        if (packetCredit < remaining) remaining = packetCredit;
+        if (connCredit != null) {
+          final previouslySent = _sentStreamHighOffsets[id] ?? 0;
+          final allowedEnd = previouslySent + (connCredit > 0 ? connCredit : 0);
+          final allowed = allowedEnd - off;
+          if (allowed <= 0) continue;
+          if (allowed < remaining) remaining = allowed;
         }
         final scratch = Uint8List(remaining < 4096 ? remaining : 4096);
         final (n, fin) = s.send.emit(scratch);
@@ -1296,8 +1344,9 @@ class Connection {
           ),
         );
         streamFrames.add(frame);
+        reserveFrame(frame);
         streamPayloadUsed += frame.wireLen();
-        _sentTotal += n;
+        _chargeNewStreamBytes(s.id, off, n);
       }
       if (streamFrames.isNotEmpty) {
         // Advance cursor past the last stream we emitted from, so the
@@ -1316,7 +1365,8 @@ class Connection {
     if (cryptoFrame == null &&
         streamFrames.isEmpty &&
         hdFrame == null &&
-        recovery.lossProbes(epoch) > 0) {
+        recovery.lossProbes(epoch) > 0 &&
+        reserveFrame(const PingFrame())) {
       pingFrame = const PingFrame();
       recovery.pingSent(epoch);
     }
@@ -1345,13 +1395,16 @@ class Connection {
     PingFrame? pmtudPingFrame;
     var pmtudProbeArmed = false;
     if (pktType == PacketType.short &&
+        !congestionLimited &&
         discoverPmtu &&
+        pmtud.getProbeSize() <= recovery.cwndAvailable() &&
         !_zeroRttSendActive &&
         pmtud.shouldProbe() &&
         _pmtudProbePn == null) {
       // Need the probe itself to be ack-eliciting. If the packet has
       // no ack-eliciting payload yet, attach a PING.
-      final alreadyEliciting = cryptoFrame != null ||
+      final alreadyEliciting =
+          cryptoFrame != null ||
           streamFrames.isNotEmpty ||
           hdFrame != null ||
           pingFrame != null;
@@ -1489,9 +1542,13 @@ class Connection {
     // (RFC 9002 §2 — non-ack-eliciting).
     final trackedFrames = <Frame>[?cryptoFrame, ...streamFrames, ?hdFrame];
     if (hdFrame != null) _handshakeDoneSent = true;
-    final ackEliciting = trackedFrames.isNotEmpty ||
-        pingFrame != null ||
-        pmtudPingFrame != null;
+    final ackEliciting =
+      trackedFrames.isNotEmpty ||
+      pingFrame != null ||
+      pmtudPingFrame != null ||
+      ctrlFrames.isNotEmpty ||
+      fcFrames.isNotEmpty ||
+      dgramFrames.isNotEmpty;
     if (ackEliciting) {
       // Sending an ack-eliciting packet also resets the idle timer
       // (RFC 9000 §10.1.1).
@@ -1858,8 +1915,19 @@ class Connection {
     for (final id in done) {
       _streams.remove(id);
       _rememberCollectedStream(id);
+      _sentStreamHighOffsets.remove(id);
     }
     return done.length;
+  }
+
+  void _chargeNewStreamBytes(int streamId, int offset, int length) {
+    if (length <= 0) return;
+    final end = offset + length;
+    final previous = _sentStreamHighOffsets[streamId] ?? 0;
+    if (end > previous) {
+      _sentTotal += end - previous;
+      _sentStreamHighOffsets[streamId] = end;
+    }
   }
 
   /// Abort the send half of stream [id] (RFC 9000 §3.2). The next
@@ -1909,7 +1977,12 @@ class Connection {
     // frame would exceed that cap.
     final cap = _peerMaxDatagramFrameSize;
     if (cap == null) throw QuicError.invalidState;
-    if (data.length > cap - 1) throw QuicError.invalidFrame;
+    final frameLength = DatagramFrame(data).wireLen();
+    final headerLength = 1 + (peerCid?.length ?? 20) + 4 + 16;
+    if (frameLength > cap ||
+        frameLength > recovery.maxDatagramSize - headerLength) {
+      throw QuicError.invalidFrame;
+    }
     _dgramSendQueue.add(Uint8List.fromList(data));
     return data.length;
   }
@@ -2389,7 +2462,7 @@ class Connection {
     close(
       errorCode: appErrorCode,
       isApp: true,
-      reason: reason == null
+        reason: reason == null
           ? null
           : Uint8List.fromList(reason.codeUnits),
     );
