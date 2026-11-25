@@ -15,6 +15,8 @@ import 'package:dart_quiche/src/handshake_keys.dart';
 import 'package:dart_quiche/src/tls_driver.dart';
 import 'package:test/test.dart';
 
+import '_packet_test_helpers.dart';
+
 Uint8List _b(String s) => Uint8List.fromList(s.codeUnits);
 
 ({Connection client, Connection server}) _handshake() {
@@ -75,6 +77,39 @@ List<H3Event> _drain(H3Connection h3) {
 }
 
 void main() {
+  for (final (streamId, payload, expected, wireCode) in [
+    (6, [0], H3Error.qpackEncoderStreamError, 0x201),
+    (10, [0], H3Error.qpackDecoderStreamError, 0x202),
+    (0, [1, 3, 0, 0, 0xff], H3Error.qpackDecompressionFailed, 0x200),
+    (0, [1, 6, 0, 0, 0x21, 0x78, 0x81, 0xff],
+      H3Error.qpackDecompressionFailed, 0x200),
+  ]) {
+    test('QPACK failure on $streamId maps to application close $wireCode ${payload.length}', () {
+      final transport = _handshake();
+      final client = H3Connection.client(transport.client);
+      final server = H3Connection.server(transport.server);
+      H3Connection.pump(transport.client, transport.server);
+      H3Connection.pump(transport.server, transport.client);
+      _drain(client);
+      _drain(server);
+      transport.client.streamSend(streamId, Uint8List.fromList(payload));
+      H3Connection.pump(transport.client, transport.server);
+      expect(() => server.pollEvent(), throwsA(expected));
+      expect(server.pollEvent(), isNull);
+      final close = transport.server.send(Epoch.application);
+      expect(close, isNotNull);
+      final decrypted = decryptShortHeaderPacket(
+        wire: close!,
+        dcidLen: transport.client.localCid.length,
+        open: transport.client.spaces.crypto(Epoch.application).cryptoOpen!,
+      );
+      final frame = Frame.fromBytes(Octets.withSlice(decrypted.payload), PacketType.short);
+      expect(frame, isA<ApplicationCloseFrame>());
+      expect((frame as ApplicationCloseFrame).errorCode, wireCode);
+      expect(transport.server.send(Epoch.application), isNull);
+    });
+  }
+
   for (final partialFin in [false, true]) {
     test('reset queues cancellation once with partial FIN=$partialFin', () {
       final transport = _handshake();

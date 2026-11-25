@@ -16,6 +16,7 @@ import 'dart:typed_data';
 
 import 'connection.dart';
 import 'error.dart';
+import 'h3_error.dart';
 import 'h3_frame.dart';
 import 'h3_header.dart';
 import 'h3_stream.dart';
@@ -232,6 +233,7 @@ class H3Connection {
   final QpackEncoder _qpackEnc = QpackEncoder();
   final QpackDecoder _qpackDec = QpackDecoder();
   final Map<int, RangeSet> _cancelledRequestSequences = {};
+  bool _qpackFailed = false;
 
   // IDs of the local uni streams we opened (control / qpack-enc /
   // qpack-dec). Set in the constructor.
@@ -682,6 +684,7 @@ class H3Connection {
   /// bytes, parse them, and return the next H3 event. Returns null
   /// when there is nothing to surface.
   H3Event? pollEvent() {
+    if (_qpackFailed) return null;
     _drainReadableStreams();
     _parseUniStreams();
     _parseRequestStreams();
@@ -805,6 +808,22 @@ class H3Connection {
         }
         if (fin || n < scratch.length) break;
       }
+    }
+  }
+
+  T _qpackOperation<T>(T Function() operation, H3Error error, int wireCode) {
+    try {
+      return operation();
+    } on Object catch (failure) {
+      if (failure is! QpackError &&
+          failure is! BufferTooShortError &&
+          failure is! RangeError) {
+        rethrow;
+      }
+      _qpackFailed = true;
+      _events.clear();
+      conn.close(errorCode: wireCode, isApp: true);
+      throw error;
     }
   }
 
@@ -967,12 +986,14 @@ class H3Connection {
       // our encoder.
       if (s.type == H3StreamType.qpackEncoder) {
         if (s._buf.isNotEmpty) {
-          _qpackDec.control(Uint8List.fromList(s._buf));
+            _qpackOperation(() => _qpackDec.control(Uint8List.fromList(s._buf)),
+              H3Error.qpackEncoderStreamError, 0x201);
           s._buf.clear();
         }
       } else if (s.type == H3StreamType.qpackDecoder) {
         if (s._buf.isNotEmpty) {
-          _qpackEnc.decoderStream(Uint8List.fromList(s._buf));
+            _qpackOperation(() => _qpackEnc.decoderStream(Uint8List.fromList(s._buf)),
+              H3Error.qpackDecoderStreamError, 0x202);
           s._buf.clear();
         }
       }
@@ -1011,8 +1032,9 @@ class H3Connection {
         final frame = parsed.frame;
         final atEnd = parsed.atEnd;
         if (frame is H3HeadersFrame) {
-            final headers = _qpackDec.decode(frame.headerBlock, 1 << 20,
-              streamId: s.id);
+              final headers = _qpackOperation(
+                () => _qpackDec.decode(frame.headerBlock, 1 << 20, streamId: s.id),
+                H3Error.qpackDecompressionFailed, 0x200);
           final isTrailer = s.headersDelivered;
           _events.add(
             H3HeadersEvent(s.id, headers, fin: atEnd, trailers: isTrailer),

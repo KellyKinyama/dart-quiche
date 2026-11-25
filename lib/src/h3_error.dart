@@ -20,6 +20,8 @@ class H3Error implements Exception {
   static const frameUnexpected = H3Error('FrameUnexpected');
   static const frameError = H3Error('FrameError');
   static const qpackDecompressionFailed = H3Error('QpackDecompressionFailed');
+    static const qpackEncoderStreamError = H3Error('QpackEncoderStreamError');
+    static const qpackDecoderStreamError = H3Error('QpackDecoderStreamError');
   static const settingsError = H3Error('SettingsError');
   static const requestRejected = H3Error('RequestRejected');
   static const requestCancelled = H3Error('RequestCancelled');
