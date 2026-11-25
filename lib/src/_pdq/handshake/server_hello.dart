@@ -1,4 +1,5 @@
 // server_hello.dart
+import 'dart:math' show Random;
 import 'dart:typed_data';
 import 'package:hex/hex.dart';
 
@@ -240,6 +241,7 @@ class ServerHelloResult {
 ServerHelloResult buildServerHelloFromClientHello({
   required ClientHello ch,
   required KeyPair serverKeyPair,
+  Random? rng,
 }) {
   // ------------------------------------------
   // 1. Select cipher suite (TLS_AES_128_GCM_SHA256)
@@ -264,10 +266,10 @@ ServerHelloResult buildServerHelloFromClientHello({
   // ------------------------------------------
   // 3. Build ServerHello
   // ------------------------------------------
-  final serverRandom = Uint8List(32);
-  for (int i = 0; i < 32; i++) {
-    serverRandom[i] = DateTime.now().microsecondsSinceEpoch >> (i % 8);
-  }
+  final random = rng ?? Random.secure();
+  final serverRandom = Uint8List.fromList(
+    List<int>.generate(32, (_) => random.nextInt(256)),
+  );
 
   final serverHelloBytes = buildServerHello(
     serverRandom: serverRandom,

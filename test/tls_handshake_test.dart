@@ -5,13 +5,51 @@
 // `TlsClientHandshake` / `TlsServerHandshake` adapters, then derives the
 // X25519 shared secret on both sides and asserts they agree.
 
+import 'dart:math';
 import 'dart:typed_data';
 
 import 'package:dart_quiche/src/tls_handshake.dart';
+import 'package:dart_quiche/src/_pdq/handshake/server_hello.dart'
+    show buildServerHelloFromClientHello;
 import 'package:test/test.dart';
 
 void main() {
   group('TLS 1.3 ClientHello/ServerHello round-trip', () {
+    test('server random is fresh and does not repeat an 8-byte pattern', () {
+      final client = TlsClientHandshake(localCid: Uint8List(8));
+      final chBytes = client.buildClientHello(hostname: 'example.com');
+      final first = TlsServerHandshake().acceptClientHello(chBytes).bytes;
+      final second = TlsServerHandshake().acceptClientHello(chBytes).bytes;
+      final firstRandom = first.sublist(6, 38);
+      final secondRandom = second.sublist(6, 38);
+
+      expect(firstRandom, hasLength(32));
+      expect(
+        firstRandom.sublist(0, 8),
+        isNot(equals(firstRandom.sublist(8, 16))),
+      );
+      expect(firstRandom, isNot(equals(secondRandom)));
+    });
+
+    test('server random supports an injected RNG', () {
+      final client = TlsClientHandshake(localCid: Uint8List(8));
+      final server = TlsServerHandshake();
+      server.acceptClientHello(
+        client.buildClientHello(hostname: 'example.com'),
+      );
+      final result = buildServerHelloFromClientHello(
+        ch: server.peerClientHello!,
+        serverKeyPair: server.keyPair,
+        rng: Random(7),
+      );
+      final expected = Random(7);
+
+      expect(
+        result.bytes.sublist(6, 38),
+        List<int>.generate(32, (_) => expected.nextInt(256)),
+      );
+    });
+
     test(
       'client builds CH; server parses + replies; shared secret matches',
       () {
