@@ -1396,12 +1396,15 @@ class Connection {
     }
 
     // Stage 2b: server emits HANDSHAKE_DONE exactly once on the
-    // application epoch as soon as application keys exist.
+    // application epoch, once the handshake is complete: the client
+    // Finished is verified (RFC 9001 §4.1.2). Sent earlier, it would let
+    // the client drop its Handshake keys before its Finished is acked.
     HandshakeDoneFrame? hdFrame;
     if (isServer &&
         epoch == Epoch.application &&
         !congestionLimited &&
         !_handshakeDoneSent &&
+        _serverHandshakeComplete &&
         cc.cryptoSeal != null &&
         reserveFrame(const HandshakeDoneFrame())) {
       hdFrame = const HandshakeDoneFrame();

@@ -47,4 +47,29 @@ void main() {
     final (n, fin) = server.streamRecv(0, Uint8List(16));
     expect((n, fin), (5, true));
   });
+  test('HANDSHAKE_DONE waits for the client Finished (RFC 9001 §4.1.2)', () {
+    final dcid = Uint8List.fromList(const [0x83, 0x94, 0xc8, 0xf0, 0x3e, 0x51, 0x57, 0x08]);
+    final client = Connection(
+        localCid: Uint8List.fromList(const [1, 2, 3, 4, 5, 6, 7, 8]), isServer: false, peerCid: dcid)
+      ..spaces.installInitialKeys(cid: dcid, version: protocolVersionV1, isServer: false);
+    final server = Connection(localCid: Uint8List.fromList(const [9, 9, 9, 9, 9, 9, 9, 9]), isServer: true)
+      ..spaces.installInitialKeys(cid: dcid, version: protocolVersionV1, isServer: true);
+    final cd = TlsClientDriver(conn: client, hostname: 'localhost');
+    final sd = TlsServerDriver(conn: server, serverCert: generateSelfSignedP256Cert(), originalDcid: dcid);
+    cd.start();
+    final rx = server.recv(client.send(Epoch.initial)!);
+    server.peerCid = rx.sourceCid!.bytes;
+    sd.poll();
+    expect(server.spaces.crypto(Epoch.application).cryptoSeal, isNotNull);
+    expect(server.send(Epoch.application), isNull, reason: 'nothing to send yet, not even HANDSHAKE_DONE');
+    client.recv(server.send(Epoch.initial)!);
+    cd.poll();
+    client.recv(server.send(Epoch.handshake)!);
+    cd.poll();
+    server.recv(client.send(Epoch.handshake)!);
+    sd.poll();
+    expect(sd.handshakeComplete, isTrue);
+    final done = server.send(Epoch.application);
+    expect(done, isNotNull, reason: 'HANDSHAKE_DONE once the Finished is verified');
+  });
 }

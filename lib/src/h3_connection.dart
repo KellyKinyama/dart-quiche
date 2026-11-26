@@ -223,6 +223,9 @@ class _H3UniStream {
   bool _settingsParsed = false;
   bool _fin = false;
 
+  /// Payload bytes of an unknown control-stream frame still to discard.
+  int skipLeft = 0;
+
   /// Raw stream-type varint value (set once [_typeParsed]). Needed for
   /// types outside the [H3StreamType] enum, e.g. the WebTransport uni
   /// stream type 0x54.
@@ -267,8 +270,21 @@ const int _ourMaxFieldSectionSize = 1 << 16;
 
 /// Stream bytes read from QUIC that the application has not polled yet,
 /// per stream. Above this, reading pauses, so the stream's flow-control
-/// credit is not returned and the peer's sending stops (D23).
-const int _maxQueuedStreamBytes = 64 * 1024;
+/// credit is not returned and the peer's sending stops (D23). It holds the
+/// largest frame parsed whole: a field section at our limit plus a push ID
+/// and a frame header (each at most 8-byte varints).
+const int _maxQueuedStreamBytes = _ourMaxFieldSectionSize + 32;
+
+/// True for an interim (1xx) response header section (RFC 9114 §4.1).
+bool _isInterimResponse(List<H3Header> headers) {
+  for (final h in headers) {
+    if (String.fromCharCodes(h.name) == ':status') {
+      final v = String.fromCharCodes(h.value);
+      return v.length == 3 && v.startsWith('1');
+    }
+  }
+  return false;
+}
 
 /// Frames that belong on the control stream only (RFC 9114 §7.2).
 bool _isControlOnlyFrame(int type) =>
@@ -1158,6 +1174,13 @@ class H3Connection {
         // RFC 9114 §6.2.1, §7.2: SETTINGS first and only once; then
         // control frames only.
         while (true) {
+          if (s.skipLeft > 0) {
+            if (s._buf.isEmpty) break;
+            final n = s.skipLeft < s._buf.length ? s.skipLeft : s._buf.length;
+            s._buf.removeRange(0, n);
+            s.skipLeft -= n;
+            continue;
+          }
           final view = Uint8List.fromList(s._buf);
           final b = Octets.withSlice(view);
           final int frameType;
@@ -1179,6 +1202,24 @@ class H3Connection {
               _isReservedH2Frame(frameType) ||
               (!isServer && frameType == maxPushFrameTypeId)) {
             _connectionError(H3Error.frameUnexpected, _h3FrameUnexpected);
+          }
+          final known = frameType == settingsFrameTypeId ||
+              frameType == goawayFrameTypeId ||
+              frameType == maxPushFrameTypeId ||
+              frameType == cancelPushFrameTypeId ||
+              frameType == priorityUpdateFrameRequestTypeId ||
+              frameType == priorityUpdateFramePushTypeId;
+          if (!known) {
+            // Unknown frame types are skipped as they arrive (§9), so a
+            // large one cannot stall the control stream.
+            s._buf.removeRange(0, headerLen);
+            s.skipLeft = payloadLen;
+            continue;
+          }
+          // A known frame is parsed whole; one too large to buffer is
+          // more than we will process (§7.2.4.1, §8.1).
+          if (headerLen + payloadLen > _maxQueuedStreamBytes) {
+            _connectionError(H3Error.excessiveLoad, _h3ExcessiveLoad);
           }
           if (view.length - headerLen < payloadLen) break;
           final payload = Uint8List.sublistView(view, headerLen, headerLen + payloadLen);
@@ -1322,14 +1363,18 @@ class H3Connection {
           }
           continue;
         }
-        if (type == headersFrameTypeId) {
-          if (s.trailersDelivered) _connectionError(H3Error.frameUnexpected, _h3FrameUnexpected);
-          if (h.length > _ourMaxFieldSectionSize) {
-            // Larger than we advertised (RFC 9114 §4.2.2).
+        if (type == headersFrameTypeId || type == pushPromiseFrameTypeId) {
+          if (type == headersFrameTypeId && s.trailersDelivered) {
+            _connectionError(H3Error.frameUnexpected, _h3FrameUnexpected);
+          }
+          // Larger than we advertised (RFC 9114 §4.2.2); a PUSH_PROMISE
+          // also carries a push ID (at most 8 bytes).
+          final limit = _ourMaxFieldSectionSize + (type == pushPromiseFrameTypeId ? 8 : 0);
+          if (h.length > limit) {
             _streamError(s, _h3ExcessiveLoad);
             break;
           }
-        } else if (type != pushPromiseFrameTypeId) {
+        } else {
           // Unknown frame types are skipped as they arrive (§9).
           s._buf.removeRange(0, h.headerLength);
           s.skipLeft = h.length;
@@ -1352,6 +1397,8 @@ class H3Connection {
             break;
           }
           _events.add(H3HeadersEvent(s.id, headers, fin: atEnd, trailers: isTrailer));
+          // §4.1: interim (1xx) responses precede the final response.
+          if (!isServer && !isTrailer && _isInterimResponse(headers)) continue;
           s.headersDelivered = true;
           if (isTrailer) s.trailersDelivered = true;
         }

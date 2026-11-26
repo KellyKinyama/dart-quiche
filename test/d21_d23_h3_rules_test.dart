@@ -175,6 +175,8 @@ void main() {
     });
   });
 
+  group('review follow-ups', _reviewFollowUps);
+
   test('D23: request bodies are read only as the application polls them', () {
     final (:client, :server) = handshakePair();
     final c = H3Connection.client(client);
@@ -227,6 +229,62 @@ void main() {
     }
     expect(fin, isTrue);
     expect(received.toBytes(), body);
+  });
+}
+
+/// Review follow-ups to c581c47: interim responses and frames larger than
+/// the per-stream read cap.
+void _reviewFollowUps() {
+  test('a client accepts interim (1xx) responses before the final one', () {
+    final (:client, :server) = handshakePair();
+    final c = H3Connection.client(client);
+    final s = H3Connection.server(server);
+    for (var i = 0; i < 3; i++) {
+      pump(client, server);
+      pump(server, client);
+    }
+    while (c.pollEvent() != null) {}
+    while (s.pollEvent() != null) {}
+    final id = c.sendRequest([_h(':method', 'GET'), _h(':scheme', 'https'), _h(':authority', 'a'), _h(':path', '/')]);
+    pump(client, server);
+    while (s.pollEvent() != null) {}
+    s.sendResponse(id, [_h(':status', '103'), _h('link', '</a.css>')], fin: false);
+    s.sendResponse(id, [_h(':status', '200')], body: _b('ok'));
+    final events = <H3Event>[];
+    for (var i = 0; i < 3; i++) {
+      pump(server, client);
+      for (var ev = c.pollEvent(); ev != null; ev = c.pollEvent()) {
+        events.add(ev);
+      }
+      pump(client, server);
+    }
+    final headers = events.whereType<H3HeadersEvent>().toList();
+    expect(headers, hasLength(2));
+    expect(headers.every((h) => !h.trailers), isTrue);
+    expect(events.whereType<H3DataEvent>().map((d) => String.fromCharCodes(d.data)).join(), 'ok');
+    expect(server.peerCloseErrorCode, isNull);
+  });
+
+  test('an unknown control frame larger than the read cap is skipped', () {
+    final (:client, :server) = handshakePair();
+    final h3 = H3Connection.server(server);
+    pump(server, client);
+    // SETTINGS, a 100000-byte reserved frame (type 0x21), then a second
+    // SETTINGS: closing with H3_FRAME_UNEXPECTED shows the parser got past
+    // the large frame.
+    client.streamSend(2, Uint8List.fromList([0x00, ..._settings, 0x21, 0x80, 0x01, 0x86, 0xa0]));
+    client.streamSend(2, Uint8List(100000));
+    client.streamSend(2, Uint8List.fromList(_settings));
+    for (var i = 0; i < 60 && client.peerCloseErrorCode == null; i++) {
+      pump(client, server);
+      try {
+        while (h3.pollEvent() != null) {}
+      } on H3Error {
+        // Raised along with the close.
+      }
+      pump(server, client);
+    }
+    expect(client.peerCloseErrorCode, 0x105);
   });
 }
 
