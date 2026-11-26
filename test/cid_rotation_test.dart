@@ -115,12 +115,13 @@ void main() {
     _ship(h.server, h.client);
     expect(h.client.peerConnectionIds.keys.toSet(), containsAll({0, 1}));
 
-    // Now the server issues seq 2 manually with retire_prior_to=2.
+    // Now the server issues seq 2 manually with retire_prior_to=2. The
+    // client switches to it, so it has the server's CID length.
     h.server.queueFrameForTest(
       NewConnectionIdFrame(
         seqNum: 2,
         retirePriorTo: 2,
-        connId: _bytes(const [2, 2, 2, 2]),
+        connId: Uint8List(h.server.localCid.length)..fillRange(0, h.server.localCid.length, 2),
         resetToken: Uint8List(16),
       ),
     );

@@ -109,6 +109,11 @@ class Header {
   List<int>? versions;
   bool keyPhase;
 
+  /// The reserved bits of the first byte after header protection is
+  /// removed (0x0c long, 0x18 short); nonzero is a PROTOCOL_VIOLATION
+  /// once the packet authenticates (RFC 9000 §17.2, §17.3.1).
+  int reservedBits = 0;
+
   Header({
     required this.ty,
     required this.version,
@@ -605,6 +610,7 @@ void decryptHdr(Octets b, Header hdr, crypto.Open aead) {
   b.buf[0] = first;
   hdr.pktNum = pn;
   hdr.pktNumLen = pnLen;
+  hdr.reservedBits = first & (_isLong(first) ? 0x0c : 0x18);
   if (hdr.ty == PacketType.short) {
     hdr.keyPhase = (first & keyPhaseBit) != 0;
   }

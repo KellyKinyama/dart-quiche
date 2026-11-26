@@ -92,6 +92,10 @@ void main() {
             version: protocolVersionV1,
             isServer: false,
           );
+    // The server's Initial ACKs the client's packet 0; this receiver
+    // stands in for the client that sent it (RFC 9000 §13.1: an ACK of an
+    // unsent packet is a PROTOCOL_VIOLATION).
+    clientConn.spaces.spaces(Epoch.initial).onPacketSent(0);
     final rxInfo2 = clientConn.recv(s2cWire!);
     expect(rxInfo2.epoch, Epoch.initial);
     expect(rxInfo2.packetType, PacketType.initial);

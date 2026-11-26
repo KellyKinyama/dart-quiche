@@ -925,6 +925,9 @@ class Connection {
       };
 
   void _processFrames(Octets fr, Header hdr, Epoch epoch, PktNumSpace space, CryptoContext cc) {
+    // RFC 9000 §17.2/§17.3.1: reserved bits must be zero; §12.4: a packet
+    // must contain at least one frame. Both are PROTOCOL_VIOLATION.
+    if (hdr.reservedBits != 0 || fr.cap == 0) throw QuicError.invalidPacket;
     while (fr.cap > 0) {
       final frame = Frame.fromBytes(fr, hdr.ty);
       if (_isAckEliciting(frame)) {
@@ -1072,6 +1075,7 @@ class Connection {
             _peerCids.remove(s);
             _pendingStreamCtrl.add(RetireConnectionIdFrame(s));
           }
+          _usePeerCidIfActiveRetired();
         }
         // RFC 9000 §5.1.1: peer must not give us more active CIDs
         // than we advertised. Treat the breach as the spec's
@@ -1080,8 +1084,15 @@ class Connection {
           throw QuicError.idLimit;
         }
       } else if (frame is RetireConnectionIdFrame) {
-        // RFC 9000 §5.1.2: peer is retiring one of the CIDs we
-        // issued. Drop it from our local pool.
+        // RFC 9000 §19.16: retiring a sequence number we never issued is
+        // a PROTOCOL_VIOLATION (MUST), and so is retiring the CID this
+        // packet was sent to (MAY).
+        if (frame.seqNum >= _nextLocalCidSeq) throw QuicError.invalidPacket;
+        final retired = _localCids[frame.seqNum] ?? (frame.seqNum == 0 ? localCid : null);
+        if (retired != null && _bytesEqual(retired, hdr.dcid.bytes)) {
+          throw QuicError.invalidPacket;
+        }
+        // The peer is retiring one of the CIDs we issued (§5.1.2).
         _localCids.remove(frame.seqNum);
       } else if (frame is DataBlockedFrame) {
         // RFC 9000 §19.12: signalling frame, no state change
@@ -2655,6 +2666,18 @@ class Connection {
     _seedCidPools();
     _peerCids.remove(seqNum);
     _pendingStreamCtrl.add(RetireConnectionIdFrame(seqNum));
+    _usePeerCidIfActiveRetired();
+  }
+
+  /// RFC 9000 §5.1.2 and §19.16: once a peer CID is retired we stop
+  /// using it, and the packet carrying RETIRE_CONNECTION_ID must not be
+  /// sent to it; switch to the lowest remaining one.
+  void _usePeerCidIfActiveRetired() {
+    final current = peerCid;
+    if (current == null || _peerCids.isEmpty) return;
+    if (_peerCids.values.any((c) => _bytesEqual(c.connId, current))) return;
+    final next = (_peerCids.keys.toList()..sort()).first;
+    peerCid = Uint8List.fromList(_peerCids[next]!.connId);
   }
 
   void _seedCidPools() {
@@ -2819,6 +2842,13 @@ class Connection {
   /// is what frees memory + advances `SendBuf.ackOff()` and what makes
   /// the RTT/CC state machine see new samples.
   void _onAckFrame(Epoch epoch, AckFrame ack) {
+    // RFC 9000 §13.1: acknowledging a packet we never sent is a
+    // PROTOCOL_VIOLATION. This also bounds the qlog expansion below by
+    // the packets actually sent.
+    final largest = ack.ranges.largest;
+    if (largest != null && largest > (spaces.spaces(epoch).largestTxPktNum ?? -1)) {
+      throw QuicError.invalidPacket;
+    }
     // RFC 9001 §6.1: receipt of an ACK in the application epoch
     // confirms that the peer has processed at least one packet under
     // the latest set of 1-RTT keys, so a subsequent key update is now

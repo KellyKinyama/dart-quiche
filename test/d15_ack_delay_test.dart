@@ -16,7 +16,8 @@ void main() {
     server.streamSend(1, Uint8List(10));
     pump(server, client);
     // An ACK for the server's packets with an ACK Delay of 1000 units.
-    final acked = RangeSet()..insert(0, 64);
+    final sent = server.spaces.spaces(Epoch.application).largestTxPktNum!;
+    final acked = RangeSet()..insert(0, sent + 1);
     client.queueFrameForTest(AckFrame(ackDelay: 1000, ranges: acked));
     server.recv(client.send(Epoch.application)!);
     expect(server.lastAckDelayUsForTest, 8000);
