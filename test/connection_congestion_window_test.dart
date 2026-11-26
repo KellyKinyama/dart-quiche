@@ -166,6 +166,29 @@ void main() {
     expect(pair.conn.recovery.bytesInFlight(), packet.length);
   });
 
+  test('after a PTO, two probes may exceed the window and no more (RFC 9002 §6.2.4)', () {
+    final pair = _pair();
+    final recovery = pair.conn.recovery;
+    pair.conn.streamSend(0, Uint8List(1000));
+    expect(pair.conn.send(Epoch.application), isNotNull);
+    recovery.onLossDetectionTimeout(
+      handshakeStatus: const HandshakeStatus.testDefault(),
+      now: DateTime.now().add(const Duration(seconds: 10)),
+    );
+    expect(recovery.lossProbes(Epoch.application), greaterThan(0));
+    // The probe carries the lost data back (a STREAM frame, not a PING).
+    pair.conn.streamSend(0, Uint8List(200 * 1000));
+    var packets = 0;
+    while (pair.conn.send(Epoch.application) != null) {
+      packets += 1;
+      if (packets > 1000) fail('sending was never limited');
+    }
+    expect(recovery.lossProbes(Epoch.application), 0);
+    // Bounded by the window, plus at most the two probes' datagrams.
+    expect(recovery.bytesInFlight(),
+        lessThanOrEqualTo(recovery.cwnd() + 2 * recovery.maxDatagramSize));
+  });
+
   for (final peerMaxData in [600, 1000]) {
     test('retransmitted offsets reuse MAX_DATA with limit $peerMaxData', () {
       final pair = _pair(peerMaxData: peerMaxData);

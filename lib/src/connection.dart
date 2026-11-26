@@ -1433,8 +1433,9 @@ class Connection {
         hdFrame == null &&
         recovery.lossProbes(epoch) > 0 &&
         reserveFrame(const PingFrame())) {
+      // Counted as a probe in recovery.onPacketSent, like any
+      // ack-eliciting packet.
       pingFrame = const PingFrame();
-      recovery.pingSent(epoch);
     }
 
     if (cryptoFrame == null &&

@@ -272,6 +272,11 @@ class LegacyRecovery {
 
     if (ackEliciting) {
       outstandingNonAckEliciting = 0;
+      // A PTO allows up to two probes beyond the congestion window
+      // (RFC 9002 §6.2.4, §7): every ack-eliciting packet is one,
+      // whether it carries a PING or retransmitted data.
+      final e = _epochs[epoch.index];
+      if (e.lossProbes > 0) e.lossProbes -= 1;
     } else {
       outstandingNonAckEliciting += 1;
     }
