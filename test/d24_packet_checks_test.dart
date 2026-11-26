@@ -7,8 +7,6 @@
 import 'dart:typed_data';
 
 import 'package:dart_quiche/dart_quiche.dart';
-import 'package:dart_quiche/src/packet.dart';
-import 'package:dart_quiche/src/ranges.dart';
 import 'package:test/test.dart';
 
 import '_handshake_helper.dart';

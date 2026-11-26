@@ -4,6 +4,7 @@
 // Packet-number-space state. Mirrors `quiche::packet::{PktNumWindow,
 // PktNumSpace, PktNumManager}`.
 
+import 'clock.dart';
 import 'ranges.dart';
 
 /// Sliding 128-packet anti-replay window (RFC 9000 §13.1).
@@ -54,7 +55,7 @@ class PktNumSpace {
   int largestRxPktNum = 0;
 
   /// Wall-clock time the largest RX packet was received.
-  DateTime largestRxPktTime = DateTime.now();
+  DateTime largestRxPktTime = quicNow();
 
   /// Largest non-probing packet number received in this space.
   int largestRxNonProbingPktNum = 0;

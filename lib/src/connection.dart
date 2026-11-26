@@ -11,6 +11,7 @@
 // driving (TLS handshake, application STREAM data) will flow once the
 // remaining wiring lands. It does not yet build outbound packets.
 
+import 'clock.dart';
 import 'dart:typed_data';
 import 'dart:math';
 
@@ -664,7 +665,7 @@ class Connection {
     recovery.onPktNumSpaceDiscarded(
       epoch: epoch,
       handshakeStatus: _handshakeStatus(),
-      now: DateTime.now(),
+      now: quicNow(),
     );
   }
 
@@ -840,11 +841,11 @@ class Connection {
     space.recvPktNum.insert(fullPn);
     if (fullPn > space.largestRxPktNum) {
       space.largestRxPktNum = fullPn;
-      space.largestRxPktTime = DateTime.now();
+      space.largestRxPktTime = quicNow();
     }
     space.recvPktNeedAck.insert(fullPn, fullPn + 1);
     // Successful decrypt resets the idle timer (RFC 9000 §10.1.2).
-    _lastActivity = DateTime.now();
+    _lastActivity = quicNow();
 
     if (qlog != null) {
       qlog!.emit(
@@ -1333,7 +1334,7 @@ class Connection {
       _collectCompletedStreams();
     }
     if (epoch == Epoch.application && !congestionLimited) {
-      final now = DateTime.now();
+      final now = quicNow();
       for (final s in _streams.values) {
         if (s.recv.almostFull()) {
           final nextMax = s.recv.maxDataNext();
@@ -1737,7 +1738,7 @@ class Connection {
     if (ackEliciting) {
       // Sending an ack-eliciting packet also resets the idle timer
       // (RFC 9000 §10.1.1).
-      _lastActivity = DateTime.now();
+      _lastActivity = quicNow();
     }
     if (pmtudProbeArmed) {
       _pmtudProbePn = pn;
@@ -1747,7 +1748,7 @@ class Connection {
     recovery.onPacketSent(
       pkt: Sent(
         pktNum: pn,
-        timeSent: DateTime.now(),
+        timeSent: quicNow(),
         size: totalLen,
         frames: trackedFrames,
         ackEliciting: ackEliciting,
@@ -1757,13 +1758,13 @@ class Connection {
       ),
       epoch: epoch,
       handshakeStatus: _handshakeStatus(),
-      now: DateTime.now(),
+      now: quicNow(),
     );
 
     _emitMetricsUpdatedIfChanged();
 
     _bytesSent += totalLen;
-    pacer.onSent(totalLen, DateTime.now());
+    pacer.onSent(totalLen, quicNow());
     return Uint8List.fromList(Uint8List.sublistView(buf, 0, totalLen));
   }
 
@@ -2305,8 +2306,10 @@ class Connection {
   /// retransmission and will be re-emitted on the next [send] for the
   /// matching epoch. On a PTO event, the next [send] is expected to
   /// carry probe data (currently the same lost-frame mechanism — PING
-  /// probes are not yet emitted on their own).
-  void onTimeout(DateTime now) {
+  /// probes are not yet emitted on their own). [now] defaults to
+  /// [quicNow]; an embedder passing its own time must use the same clock.
+  void onTimeout([DateTime? now]) {
+    now ??= quicNow();
     if (checkIdleTimeout(now)) return;
     recovery.onLossDetectionTimeout(
       handshakeStatus: _handshakeStatus(),
@@ -2351,11 +2354,11 @@ class Connection {
   /// requirement that idle-timeout closure be invisible to the peer.
   /// Returns `true` if the connection transitioned to draining as a
   /// result of this call.
-  bool checkIdleTimeout(DateTime now) {
+  bool checkIdleTimeout([DateTime? now]) {
     if (_isDraining || _pendingClose != null) return false;
     final deadline = idleTimeoutDeadline();
     if (deadline == null) return false;
-    if (now.isBefore(deadline)) return false;
+    if ((now ?? quicNow()).isBefore(deadline)) return false;
     _isDraining = true;
     return true;
   }
@@ -2846,7 +2849,7 @@ class Connection {
     );
     space.onPacketSent(pn);
     _bytesSent += totalLen;
-    pacer.onSent(totalLen, DateTime.now());
+    pacer.onSent(totalLen, quicNow());
     return Uint8List.fromList(Uint8List.sublistView(buf, 0, totalLen));
   }
 
@@ -2892,7 +2895,7 @@ class Connection {
           : 0,
       epoch: epoch,
       handshakeStatus: _handshakeStatus(),
-      now: DateTime.now(),
+      now: quicNow(),
     );
 
     // RFC 8899 §4.6 / RFC 9000 §14.3: classify any in-flight DPLPMTUD

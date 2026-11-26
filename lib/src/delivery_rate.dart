@@ -4,6 +4,7 @@
 // Dart port of `quiche::recovery::congestion::delivery_rate`
 // (draft-cheng-iccrg-delivery-rate-estimation-01).
 
+import 'clock.dart';
 import 'acked.dart';
 import 'bandwidth.dart';
 import 'sent.dart';
@@ -38,8 +39,8 @@ class Rate {
   final _RateSample _rateSample = _RateSample();
 
   Rate({DateTime? now})
-    : deliveredTime = now ?? DateTime.now(),
-      firstSentTime = now ?? DateTime.now();
+    : deliveredTime = now ?? quicNow(),
+      firstSentTime = now ?? quicNow();
 
   void onPacketSent(Sent pkt, int bytesInFlight, int bytesLost) {
     if (bytesInFlight == 0) {

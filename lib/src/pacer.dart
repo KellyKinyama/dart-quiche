@@ -10,6 +10,8 @@
 // [Connection]'s hot-path `pacer.onSent(...)` so the bucket is
 // always accurate without callers having to remember to debit it.
 
+import 'clock.dart';
+
 import 'dart:math' as math;
 
 /// Sentinel for "no pacing" — embedders pass this into [Pacer.setRate]
@@ -37,7 +39,7 @@ class Pacer {
 
   Pacer({this.rate = pacerRateUnlimited, this.burst = 1500, DateTime? now})
       : _tokens = burst.toDouble(),
-        _last = now ?? DateTime.now();
+        _last = now ?? quicNow();
 
   /// Re-rates the bucket. Tokens already accrued are kept; the next
   /// [untilReady]/[onSent] uses the new rate going forward.

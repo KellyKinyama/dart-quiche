@@ -29,6 +29,8 @@
 // tracker. Specialised for `Duration` because that is the only `T`
 // used by the recovery layer.
 
+import 'clock.dart';
+
 class _Sample {
   final DateTime time;
   final Duration value;
@@ -40,7 +42,7 @@ class MinmaxDuration {
   final List<_Sample> _estimate;
 
   MinmaxDuration(Duration initial)
-    : _estimate = List<_Sample>.filled(3, _Sample(DateTime.now(), initial));
+    : _estimate = List<_Sample>.filled(3, _Sample(quicNow(), initial));
 
   /// Current minimum.
   Duration get value => _estimate[0].value;

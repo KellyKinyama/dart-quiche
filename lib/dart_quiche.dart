@@ -1,6 +1,7 @@
 /// Public re-exports for the dart-quiche wire layer.
 library;
 
+export 'src/clock.dart';
 export 'src/error.dart';
 export 'src/frame.dart';
 export 'src/octets.dart';
