@@ -189,6 +189,29 @@ class _H3RequestStream {
   set headersDelivered(bool v) => _headersDelivered = v;
 
   bool finishedEmitted = false;
+  bool trailersDelivered = false;
+
+  /// Bytes of the current DATA frame's payload still to come; they are
+  /// surfaced as they arrive rather than once the frame is complete.
+  int dataLeft = 0;
+
+  /// Bytes of an unknown or skipped frame's payload still to discard.
+  int skipLeft = 0;
+
+  /// The type, payload length and header length of the next frame, or
+  /// null until its header is buffered.
+  ({int type, int length, int headerLength})? peekFrameHeader() {
+    if (_buf.isEmpty) return null;
+    final view = Uint8List.fromList(_buf.length > 16 ? _buf.sublist(0, 16) : _buf);
+    final b = Octets.withSlice(view);
+    try {
+      final type = b.getVarint();
+      final length = b.getVarint();
+      return (type: type, length: length, headerLength: b.off);
+    } on Object {
+      return null;
+    }
+  }
 }
 
 /// Per-uni-stream classification + buffer.
@@ -225,6 +248,107 @@ const int _wtUniStreamTypeId = 0x54;
 /// WebTransport `WEBTRANSPORT_STREAM` bidi frame type (`varint(0x41)`).
 const int _wtBidiFrameTypeId = 0x41;
 
+// HTTP/3 error codes (RFC 9114 §8.1).
+const int _h3StreamCreationError = 0x103;
+const int _h3ClosedCriticalStream = 0x104;
+const int _h3FrameUnexpected = 0x105;
+const int _h3FrameError = 0x106;
+const int _h3ExcessiveLoad = 0x107;
+const int _h3SettingsError = 0x109;
+const int _h3MissingSettings = 0x10a;
+const int _h3RequestIncomplete = 0x10d;
+const int _h3MessageError = 0x10e;
+
+/// The field section size we advertise (SETTINGS_MAX_FIELD_SECTION_SIZE)
+/// and enforce when decoding.
+const int _ourMaxFieldSectionSize = 1 << 16;
+
+/// Stream bytes read from QUIC that the application has not polled yet,
+/// per stream. Above this, reading pauses, so the stream's flow-control
+/// credit is not returned and the peer's sending stops (D23).
+const int _maxQueuedStreamBytes = 64 * 1024;
+
+/// Frames that belong on the control stream only (RFC 9114 §7.2).
+bool _isControlOnlyFrame(int type) =>
+    type == cancelPushFrameTypeId ||
+    type == settingsFrameTypeId ||
+    type == goawayFrameTypeId ||
+    type == maxPushFrameTypeId ||
+    type == priorityUpdateFrameRequestTypeId ||
+    type == priorityUpdateFramePushTypeId;
+
+/// HTTP/2 frame types with no HTTP/3 meaning (RFC 9114 §7.2.8, §11.2.1).
+bool _isReservedH2Frame(int type) => type == 0x2 || type == 0x6 || type == 0x8 || type == 0x9;
+
+bool _isConnectionSpecific(String name) =>
+    name == 'connection' ||
+    name == 'keep-alive' ||
+    name == 'proxy-connection' ||
+    name == 'transfer-encoding' ||
+    name == 'upgrade';
+
+/// RFC 9114 §4.2-§4.4 (and RFC 9220 Extended CONNECT): true when a
+/// request's fields are well formed. [trailers] validates a trailer
+/// section, where pseudo-header fields are not allowed.
+bool _validRequestFields(List<H3Header> headers, {required bool trailers}) {
+  var regularSeen = false;
+  String? method, scheme, path, authority, protocol;
+  var host = false;
+  for (final h in headers) {
+    final name = String.fromCharCodes(h.name);
+    if (name.isEmpty) return false;
+    for (final c in h.name) {
+      if (c >= 0x41 && c <= 0x5a) return false; // upper case (§4.2)
+    }
+    for (final c in h.value) {
+      if (c == 0 || c == 0x0a || c == 0x0d) return false;
+    }
+    final value = String.fromCharCodes(h.value);
+    if (name.startsWith(':')) {
+      // Pseudo-header fields come first, once each, never in trailers.
+      if (trailers || regularSeen) return false;
+      switch (name) {
+        case ':method':
+          if (method != null) return false;
+          method = value;
+        case ':scheme':
+          if (scheme != null) return false;
+          scheme = value;
+        case ':path':
+          if (path != null || value.isEmpty) return false;
+          path = value;
+        case ':authority':
+          if (authority != null || value.isEmpty) return false;
+          authority = value;
+        case ':protocol':
+          if (protocol != null) return false;
+          protocol = value;
+        default:
+          return false;
+      }
+      continue;
+    }
+    regularSeen = true;
+    if (_isConnectionSpecific(name)) return false;
+    if (name == 'te' && value != 'trailers') return false;
+    if (name == 'host') {
+      if (value.isEmpty) return false;
+      host = true;
+    }
+  }
+  if (trailers) return true;
+  if (method == null) return false;
+  if (method == 'CONNECT' && protocol == null) {
+    // §4.4: CONNECT has :authority and neither :scheme nor :path.
+    return authority != null && scheme == null && path == null;
+  }
+  if (protocol != null && method != 'CONNECT') return false;
+  // Extended CONNECT (RFC 9220) has all of them, like other requests.
+  if (scheme == null || path == null) return false;
+  if ((scheme == 'http' || scheme == 'https') && authority == null && !host) return false;
+  return true;
+}
+
 /// HTTP/3 connection layer wrapping a QUIC [Connection].
 class H3Connection {
   final Connection conn;
@@ -233,7 +357,7 @@ class H3Connection {
   final QpackEncoder _qpackEnc = QpackEncoder();
   final QpackDecoder _qpackDec = QpackDecoder();
   final Map<int, RangeSet> _cancelledRequestSequences = {};
-  bool _qpackFailed = false;
+  bool _failed = false;
 
   // IDs of the local uni streams we opened (control / qpack-enc /
   // qpack-dec). Set in the constructor.
@@ -296,6 +420,13 @@ class H3Connection {
 
   final Map<int, _H3RequestStream> _reqStreams = {};
   final Map<int, _H3UniStream> _uniStreams = {};
+
+  /// Data bytes per stream in events the application has not polled.
+  final Map<int, int> _queued = {};
+
+  /// The peer's control, QPACK encoder and QPACK decoder stream IDs: one of
+  /// each is allowed, and none may close (RFC 9114 §6.2.1, RFC 9204 §4.2).
+  final Map<H3StreamType, int> _peerCriticalStreams = {};
 
   // Queue of pending events ready for [pollEvent].
   final List<H3Event> _events = [];
@@ -374,7 +505,7 @@ class H3Connection {
     final settings = H3SettingsFrame(
       qpackMaxTableCapacity: _ourQpackMaxCapacity,
       qpackBlockedStreams: 0,
-      maxFieldSectionSize: 1 << 16,
+      maxFieldSectionSize: _ourMaxFieldSectionSize,
       h3Datagram: 1,
       connectProtocolEnabled: 1,
       // WebTransport over HTTP/3 (draft-ietf-webtrans-http3). Browsers
@@ -687,7 +818,7 @@ class H3Connection {
   /// bytes, parse them, and return the next H3 event. Returns null
   /// when there is nothing to surface.
   H3Event? pollEvent() {
-    if (_qpackFailed) return null;
+    if (_failed) return null;
     _drainReadableStreams();
     _parseUniStreams();
     _parseRequestStreams();
@@ -696,8 +827,34 @@ class H3Connection {
     // acks; inbound SETTINGS may trigger Set Capacity. Flush both.
     _flushQpackStreams();
     if (_events.isEmpty) return null;
-    return _events.removeAt(0);
+    final ev = _events.removeAt(0);
+    final polled = switch (ev) {
+      H3DataEvent(:final data) => data.length,
+      H3WebTransportBidiStreamEvent(:final data) => data.length,
+      H3WebTransportUniStreamEvent(:final data) => data.length,
+      _ => 0,
+    };
+    if (polled > 0) {
+      final left = (_queued[ev.streamId] ?? 0) - polled;
+      if (left > 0) {
+        _queued[ev.streamId] = left;
+      } else {
+        _queued.remove(ev.streamId);
+      }
+    }
+    return ev;
   }
+
+  /// Queues an event carrying stream data, counting its bytes against the
+  /// stream until the application polls it.
+  void _queueStreamData(H3Event ev, int bytes) {
+    if (bytes > 0) _queued[ev.streamId] = (_queued[ev.streamId] ?? 0) + bytes;
+    _events.add(ev);
+  }
+
+  /// Bytes of stream [id] read from QUIC but not yet polled (tests).
+  int bufferedBytesForTest(int id) =>
+      (_queued[id] ?? 0) + (_reqStreams[id]?._buf.length ?? _uniStreams[id]?._buf.length ?? 0);
 
   /// Drop fully-consumed request / WebTransport streams so their buffers
   /// don't accumulate over a long-lived session (e.g. an interactive
@@ -787,20 +944,32 @@ class H3Connection {
         _cancelRequestRead(id);
         continue;
       }
+      if (!isBidi &&
+          _peerCriticalStreams.containsValue(id) &&
+          conn.streamRecvError(id) != null) {
+        _connectionError(H3Error.closedCriticalStream, _h3ClosedCriticalStream);
+      }
       if (!conn.streamReadable(id)) continue;
+      // Backpressure (D23): what was read but not yet polled counts, so a
+      // peer cannot make us buffer more than this per stream.
+      final buffered = (isBidi ? _reqStreams[id]?._buf.length : _uniStreams[id]?._buf.length) ?? 0;
+      var room = _maxQueuedStreamBytes - buffered - (_queued[id] ?? 0);
+      if (room <= 0) continue;
       final scratch = Uint8List(8192);
       var guard = 16;
-      while (guard-- > 0) {
+      while (guard-- > 0 && room > 0) {
         final int n;
         final bool fin;
         try {
-          final r = conn.streamRecv(id, scratch);
+          final r = conn.streamRecv(
+              id, room < scratch.length ? Uint8List.sublistView(scratch, 0, room) : scratch);
           n = r.$1;
           fin = r.$2;
         } on Object {
           break;
         }
         if (n == 0 && !fin) break;
+        room -= n;
         final bytes = Uint8List.fromList(Uint8List.sublistView(scratch, 0, n));
         if (isBidi) {
           final s = _reqStreams.putIfAbsent(id, () => _H3RequestStream(id));
@@ -823,11 +992,41 @@ class H3Connection {
           failure is! RangeError) {
         rethrow;
       }
-      _qpackFailed = true;
-      _events.clear();
-      conn.close(errorCode: wireCode, isApp: true);
-      throw error;
+      _connectionError(error, wireCode);
     }
+  }
+
+  /// Closes the connection with HTTP/3 error [wireCode] (RFC 9114 §8.1)
+  /// and throws [error] to the caller of [pollEvent]. Nothing more is
+  /// surfaced on this connection.
+  Never _connectionError(H3Error error, int wireCode) {
+    _failed = true;
+    _events.clear();
+    conn.close(errorCode: wireCode, isApp: true);
+    throw error;
+  }
+
+  /// A frame from the peer, parsed; malformed frames are connection
+  /// errors (RFC 9114 §7.1, §7.2.4).
+  H3Frame _parseFrame(int type, int length, Uint8List payload) {
+    try {
+      return H3Frame.fromBytes(type, length, payload);
+    } on H3Error catch (e) {
+      if (e == H3Error.settingsError) _connectionError(e, _h3SettingsError);
+      if (e == H3Error.excessiveLoad) _connectionError(e, _h3ExcessiveLoad);
+      _connectionError(H3Error.frameError, _h3FrameError);
+    } on Object {
+      _connectionError(H3Error.frameError, _h3FrameError);
+    }
+  }
+
+  /// Resets a request stream with [code] (a stream error, RFC 9114 §8):
+  /// both directions stop, and nothing more is surfaced for it.
+  void _streamError(_H3RequestStream s, int code) {
+    conn.streamStopSending(s.id, code);
+    conn.streamReset(s.id, code);
+    _cancelRequestRead(s.id);
+    _queued.remove(s.id);
   }
 
   void _parseUniStreams() {
@@ -850,6 +1049,23 @@ class H3Connection {
         s.typeVarint = ty;
         s.type = H3StreamType.deserialize(ty);
         s._typeParsed = true;
+        final type = s.type!;
+        if (type == H3StreamType.control ||
+            type == H3StreamType.qpackEncoder ||
+            type == H3StreamType.qpackDecoder) {
+          // One of each (RFC 9114 §6.2.1, RFC 9204 §4.2).
+          if (_peerCriticalStreams.containsKey(type)) {
+            _connectionError(H3Error.streamCreationError, _h3StreamCreationError);
+          }
+          _peerCriticalStreams[type] = s.id;
+        } else if (type == H3StreamType.push && isServer) {
+          // Only servers push (RFC 9114 §6.2.2).
+          _connectionError(H3Error.streamCreationError, _h3StreamCreationError);
+        }
+      }
+      if (s._typeParsed && s._fin && _peerCriticalStreams[s.type] == s.id) {
+        // A critical stream may never end (RFC 9114 §6.2.1).
+        _connectionError(H3Error.closedCriticalStream, _h3ClosedCriticalStream);
       }
 
       // Inbound (client-initiated) WebTransport unidirectional stream.
@@ -876,70 +1092,23 @@ class H3Connection {
           final data = Uint8List.fromList(s._buf);
           s._buf.clear();
           if (s._fin) s._wtFinEmitted = true;
-          _events.add(
+          _queueStreamData(
             H3WebTransportUniStreamEvent(
               s.id,
               s.wtSessionId!,
               data,
               fin: s._fin,
             ),
+            data.length,
           );
         }
         continue;
       }
 
-      if (s.type == H3StreamType.control && !s._settingsParsed) {
-        // Try to peel one SETTINGS frame.
-        if (s._buf.length < 2) continue;
-        final view = Uint8List.fromList(s._buf);
-        final b = Octets.withSlice(view);
-        final int frameType;
-        final int payloadLen;
-        try {
-          frameType = b.getVarint();
-          payloadLen = b.getVarint();
-        } on Object {
-          continue;
-        }
-        final headerLen = b.off;
-        if (view.length - headerLen < payloadLen) continue;
-        final payload = Uint8List.sublistView(
-          view,
-          headerLen,
-          headerLen + payloadLen,
-        );
-        if (frameType == settingsFrameTypeId) {
-          final f = H3Frame.fromBytes(frameType, payloadLen, payload);
-          if (f is H3SettingsFrame) {
-            _qpackEnc.setMaxBlockedStreams(f.qpackBlockedStreams ?? 0);
-            // Honour SETTINGS_QPACK_MAX_TABLE_CAPACITY: cap our
-            // encoder's local dynamic-table mirror to the peer's
-            // advertised limit. Emits a Set Capacity instruction on
-            // our encoder stream.
-            final peerCap = f.qpackMaxTableCapacity ?? 0;
-            if (peerCap > 0) {
-              final cap = peerCap < _ourQpackMaxCapacity
-                  ? peerCap
-                  : _ourQpackMaxCapacity;
-              _qpackEnc.setCapacity(cap, maxCapacity: peerCap);
-            }
-            if ((f.h3Datagram ?? 0) == 1) {
-              _peerH3DatagramEnabled = true;
-            }
-            if ((f.connectProtocolEnabled ?? 0) == 1) {
-              _peerEnableConnectProtocol = true;
-            }
-            _events.add(H3SettingsEvent(f));
-          }
-        }
-        s._buf.removeRange(0, headerLen + payloadLen);
-        s._settingsParsed = true;
-      }
-      if (s.type == H3StreamType.control && s._settingsParsed) {
-        // After SETTINGS, control stream may carry GOAWAY,
-        // MAX_PUSH_ID, CANCEL_PUSH, PRIORITY_UPDATE. We only surface
-        // GOAWAY for now and skip past the rest.
-        while (s._buf.length >= 2) {
+      if (s.type == H3StreamType.control) {
+        // RFC 9114 §6.2.1, §7.2: SETTINGS first and only once; then
+        // control frames only.
+        while (true) {
           final view = Uint8List.fromList(s._buf);
           final b = Octets.withSlice(view);
           final int frameType;
@@ -951,37 +1120,48 @@ class H3Connection {
             break;
           }
           final headerLen = b.off;
+          if (!s._settingsParsed && frameType != settingsFrameTypeId) {
+            _connectionError(H3Error.missingSettings, _h3MissingSettings);
+          }
+          if ((s._settingsParsed && frameType == settingsFrameTypeId) ||
+              frameType == dataFrameTypeId ||
+              frameType == headersFrameTypeId ||
+              frameType == pushPromiseFrameTypeId ||
+              _isReservedH2Frame(frameType) ||
+              (!isServer && frameType == maxPushFrameTypeId)) {
+            _connectionError(H3Error.frameUnexpected, _h3FrameUnexpected);
+          }
           if (view.length - headerLen < payloadLen) break;
-          final payload = Uint8List.sublistView(
-            view,
-            headerLen,
-            headerLen + payloadLen,
-          );
-          final f = H3Frame.fromBytes(frameType, payloadLen, payload);
-          if (f is H3GoAwayFrame) {
+          final payload = Uint8List.sublistView(view, headerLen, headerLen + payloadLen);
+          final f = _parseFrame(frameType, payloadLen, payload);
+          s._buf.removeRange(0, headerLen + payloadLen);
+          if (f is H3SettingsFrame) {
+            s._settingsParsed = true;
+            _qpackEnc.setMaxBlockedStreams(f.qpackBlockedStreams ?? 0);
+            // Honour SETTINGS_QPACK_MAX_TABLE_CAPACITY: cap our
+            // encoder's local dynamic-table mirror to the peer's
+            // advertised limit. Emits a Set Capacity instruction on
+            // our encoder stream.
+            final peerCap = f.qpackMaxTableCapacity ?? 0;
+            if (peerCap > 0) {
+              final cap = peerCap < _ourQpackMaxCapacity ? peerCap : _ourQpackMaxCapacity;
+              _qpackEnc.setCapacity(cap, maxCapacity: peerCap);
+            }
+            if ((f.h3Datagram ?? 0) == 1) _peerH3DatagramEnabled = true;
+            if ((f.connectProtocolEnabled ?? 0) == 1) _peerEnableConnectProtocol = true;
+            _events.add(H3SettingsEvent(f));
+          } else if (f is H3GoAwayFrame) {
             _events.add(H3GoAwayEvent(f.id));
           } else if (f is H3MaxPushIdFrame) {
             _events.add(H3MaxPushIdEvent(f.pushId));
           } else if (f is H3CancelPushFrame) {
             _events.add(H3CancelPushEvent(f.pushId));
           } else if (f is H3PriorityUpdateRequestFrame) {
-            _events.add(
-              H3PriorityUpdateEvent(
-                f.prioritizedElementId,
-                f.priorityFieldValue,
-                forPush: false,
-              ),
-            );
+            _events.add(H3PriorityUpdateEvent(f.prioritizedElementId, f.priorityFieldValue, forPush: false));
           } else if (f is H3PriorityUpdatePushFrame) {
-            _events.add(
-              H3PriorityUpdateEvent(
-                f.prioritizedElementId,
-                f.priorityFieldValue,
-                forPush: true,
-              ),
-            );
+            _events.add(H3PriorityUpdateEvent(f.prioritizedElementId, f.priorityFieldValue, forPush: true));
           }
-          s._buf.removeRange(0, headerLen + payloadLen);
+          // Unknown frame types are ignored (RFC 9114 §9).
         }
       }
       // Peer's QPACK encoder stream → drives our decoder's dynamic
@@ -1004,12 +1184,18 @@ class H3Connection {
   }
 
   void _parseRequestStreams() {
-    for (final s in _reqStreams.values) {
+    // A copy: a stream error removes the stream while we iterate.
+    for (final s in _reqStreams.values.toList()) {
       // Classify the bidi stream on its first varint. A
       // `WEBTRANSPORT_STREAM` (0x41) prefix marks a client-opened WT
       // bidi stream carrying raw bytes rather than H3 frames.
       if (!s._wtClassified) {
-        if (s._buf.isEmpty) continue;
+        if (s._buf.isEmpty && !s._fin) continue;
+        if (s._buf.isEmpty) {
+          s._wtClassified = true; // ended with no bytes: a request stream
+        }
+      }
+      if (!s._wtClassified) {
         final needed = 1 << (s._buf[0] >> 6);
         if (s._buf.length < needed) continue; // await the full varint
         final b = Octets.withSlice(Uint8List.fromList(s._buf));
@@ -1029,46 +1215,104 @@ class H3Connection {
         continue;
       }
 
-      while (true) {
+      // RFC 9114 §4.1: HEADERS, then DATA, then optional trailing HEADERS.
+      // DATA payloads are surfaced as they arrive (D23).
+      while (!_isCancelledRequest(s.id)) {
+        if (s.dataLeft > 0 || s.skipLeft > 0) {
+          if (s._buf.isEmpty) break;
+          final left = s.dataLeft > 0 ? s.dataLeft : s.skipLeft;
+          final n = left < s._buf.length ? left : s._buf.length;
+          final chunk = Uint8List.fromList(s._buf.sublist(0, n));
+          s._buf.removeRange(0, n);
+          if (s.dataLeft > 0) {
+            s.dataLeft -= n;
+            final atEnd = s.dataLeft == 0 && s._buf.isEmpty && s._fin;
+            _queueStreamData(H3DataEvent(s.id, chunk, fin: atEnd), n);
+          } else {
+            s.skipLeft -= n;
+          }
+          continue;
+        }
+        final h = s.peekFrameHeader();
+        if (h == null) break;
+        final type = h.type;
+        if (_isControlOnlyFrame(type) ||
+            _isReservedH2Frame(type) ||
+            (isServer && type == pushPromiseFrameTypeId)) {
+          _connectionError(H3Error.frameUnexpected, _h3FrameUnexpected);
+        }
+        if (type == dataFrameTypeId) {
+          if (!s.headersDelivered || s.trailersDelivered) {
+            _connectionError(H3Error.frameUnexpected, _h3FrameUnexpected);
+          }
+          s._buf.removeRange(0, h.headerLength);
+          s.dataLeft = h.length;
+          if (h.length == 0 && s._buf.isEmpty && s._fin) {
+            _queueStreamData(H3DataEvent(s.id, Uint8List(0), fin: true), 0);
+          }
+          continue;
+        }
+        if (type == headersFrameTypeId) {
+          if (s.trailersDelivered) _connectionError(H3Error.frameUnexpected, _h3FrameUnexpected);
+          if (h.length > _ourMaxFieldSectionSize) {
+            // Larger than we advertised (RFC 9114 §4.2.2).
+            _streamError(s, _h3ExcessiveLoad);
+            break;
+          }
+        } else if (type != pushPromiseFrameTypeId) {
+          // Unknown frame types are skipped as they arrive (§9).
+          s._buf.removeRange(0, h.headerLength);
+          s.skipLeft = h.length;
+          continue;
+        }
+        if (s._buf.length - h.headerLength < h.length) break;
         final parsed = s.tryParseFrame();
         if (parsed == null) break;
         final frame = parsed.frame;
         final atEnd = parsed.atEnd;
         if (frame is H3HeadersFrame) {
-              final headers = _qpackOperation(
-                () => _qpackDec.decode(frame.headerBlock, 1 << 20, streamId: s.id),
-                H3Error.qpackDecompressionFailed, 0x200);
+          final headers = _qpackOperation(
+              () => _qpackDec.decode(frame.headerBlock, _ourMaxFieldSectionSize, streamId: s.id),
+              H3Error.qpackDecompressionFailed,
+              0x200);
           final isTrailer = s.headersDelivered;
-          _events.add(
-            H3HeadersEvent(s.id, headers, fin: atEnd, trailers: isTrailer),
-          );
+          // RFC 9114 §4.1.2: a malformed request is a stream error.
+          if (isServer && !_validRequestFields(headers, trailers: isTrailer)) {
+            _streamError(s, _h3MessageError);
+            break;
+          }
+          _events.add(H3HeadersEvent(s.id, headers, fin: atEnd, trailers: isTrailer));
           s.headersDelivered = true;
-        } else if (frame is H3DataFrame) {
-          _events.add(H3DataEvent(s.id, frame.payload, fin: atEnd));
-        } else if (frame is H3SettingsFrame) {
-          // SETTINGS on a request stream is a protocol error per
-          // RFC 9114 §7.2.4 — we surface no event and the underlying
-          // QUIC layer will catch any further misuse.
+          if (isTrailer) s.trailersDelivered = true;
         }
+        // PUSH_PROMISE (client side) is not acted on.
       }
-      if (s._buf.isEmpty &&
-          s.isFin &&
-          s.headersDelivered &&
-          !s.finishedEmitted) {
-        s.finishedEmitted = true;
-        // Don't add a separate Finished event when the last emitted
-        // event already carried fin=true.
-        final lastCarriedFin = _events
-            .where(
-              (e) =>
-                  e.streamId == s.id &&
-                  ((e is H3HeadersEvent && e.fin) ||
-                      (e is H3DataEvent && e.fin)),
-            )
-            .isNotEmpty;
-        if (!lastCarriedFin) {
-          _events.add(H3FinishedEvent(s.id));
+      if (_isCancelledRequest(s.id)) continue;
+      if (s.isFin && s._buf.isEmpty && s.dataLeft == 0 && s.skipLeft == 0) {
+        if (!s.headersDelivered) {
+          // The stream ended before a request (RFC 9114 §4.1).
+          if (isServer) _streamError(s, _h3RequestIncomplete);
+          continue;
         }
+        if (!s.finishedEmitted) {
+          s.finishedEmitted = true;
+          // Don't add a separate Finished event when the last emitted
+          // event already carried fin=true.
+          final lastCarriedFin = _events
+              .where(
+                (e) =>
+                    e.streamId == s.id &&
+                    ((e is H3HeadersEvent && e.fin) || (e is H3DataEvent && e.fin)),
+              )
+              .isNotEmpty;
+          if (!lastCarriedFin) {
+            _events.add(H3FinishedEvent(s.id));
+          }
+        }
+      } else if (s.isFin && (s.dataLeft > 0 || s.skipLeft > 0 || s._buf.isNotEmpty)) {
+        // Everything has arrived (FIN), yet a frame is incomplete: the
+        // stream ended inside a frame (RFC 9114 §7.1).
+        _connectionError(H3Error.frameError, _h3FrameError);
       }
     }
   }

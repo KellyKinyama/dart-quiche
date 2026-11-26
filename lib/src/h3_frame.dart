@@ -458,6 +458,8 @@ H3SettingsFrame _parseSettings(Octets b, int settingsLength) {
     final identifier = b.getVarint();
     final value = b.getVarint();
 
+    // A setting may appear once (RFC 9114 §7.2.4: MAY be H3_SETTINGS_ERROR).
+    if (raw.any((s) => s.$1 == identifier)) throw H3Error.settingsError;
     raw.add((identifier, value));
 
     switch (identifier) {

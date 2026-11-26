@@ -140,7 +140,10 @@ void main() {
   }
 
   for (final partialFin in [false, true]) {
-    test('reset queues cancellation once with partial FIN=$partialFin', () {
+    // A partial HEADERS frame, then a reset. (With FIN after the partial
+    // frame the stream would end inside a frame: H3_FRAME_ERROR, RFC 9114
+    // §7.1, tested in d21_h3_rules_test.dart.)
+    test('reset queues cancellation once with partial HEADERS=$partialFin', () {
       final transport = _handshake();
       final client = H3Connection.client(transport.client);
       final server = H3Connection.server(transport.server);
@@ -149,7 +152,7 @@ void main() {
       _drain(client);
       _drain(server);
       if (partialFin) {
-        transport.client.streamSend(0, Uint8List.fromList([1, 10, 0]), fin: true);
+        transport.client.streamSend(0, Uint8List.fromList([1, 10, 0]));
         H3Connection.pump(transport.client, transport.server);
         _drain(server);
       } else {
