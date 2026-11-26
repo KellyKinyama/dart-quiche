@@ -2229,6 +2229,17 @@ class Connection {
 
   int? streamRecvError(int id) => _streams[id]?.recv.error;
 
+  /// Bytes written so far on stream [id] (the end of its send buffer).
+  int streamWriteOffset(int id) => _streams[id]?.send.off ?? 0;
+
+  /// True once the peer has acknowledged every byte of stream [id]
+  /// below [offset] (or the stream was collected after completing).
+  bool streamAckedThrough(int id, int offset) {
+    final s = _streams[id];
+    if (s == null) return _isCollectedStream(id);
+    return s.send.ackOff() >= offset;
+  }
+
   /// Ids of every stream the QUIC layer currently tracks (either
   /// direction). Lets higher layers discover peer-opened streams —
   /// including high-id WebTransport uni/bidi streams — without having

@@ -256,6 +256,7 @@ const int _h3FrameError = 0x106;
 const int _h3ExcessiveLoad = 0x107;
 const int _h3SettingsError = 0x109;
 const int _h3MissingSettings = 0x10a;
+const int _h3RequestRejected = 0x10b;
 const int _h3RequestIncomplete = 0x10d;
 const int _h3MessageError = 0x10e;
 
@@ -686,13 +687,55 @@ class H3Connection {
     return null;
   }
 
-  /// Send a GOAWAY frame on our control stream signalling the highest
-  /// stream id we will process. RFC 9114 §5.2.
+  /// Send a GOAWAY frame on our control stream (RFC 9114 §5.2). On a
+  /// server, [id] is a client-initiated bidirectional stream ID: requests
+  /// on streams at or above it are not processed and, once the peer has
+  /// acknowledged the GOAWAY, are reset with H3_REQUEST_REJECTED so the
+  /// client can retry them elsewhere. A later GOAWAY must not raise the ID.
   void sendGoAway(int id) {
+    if (id < 0 || (isServer && id % 4 != 0)) {
+      throw ArgumentError.value(id, 'id', 'must be a client bidirectional stream ID');
+    }
+    final previous = _goAwaySent;
+    if (previous != null && id > previous) {
+      throw ArgumentError.value(id, 'id', 'must not exceed the previous GOAWAY ($previous)');
+    }
     final frame = H3GoAwayFrame(id);
     final buf = Uint8List(32);
     final n = frame.toBytes(Octets.withSlice(buf));
     conn.streamSend(_localCtrlId, Uint8List.sublistView(buf, 0, n));
+    _goAwaySent = id;
+    _goAwayEnd = conn.streamWriteOffset(_localCtrlId);
+  }
+
+  int? _goAwaySent;
+  int _goAwayEnd = 0;
+
+  /// The ID of the last GOAWAY we sent, or null.
+  int? get goAwaySent => _goAwaySent;
+
+  /// True once a server has sent GOAWAY and every request below its ID
+  /// is complete, its response acknowledged: the connection can close.
+  bool get drained {
+    final g = _goAwaySent;
+    if (g == null || !isServer) return false;
+    for (final id in conn.streamIds) {
+      if (id % 4 == 0 && id < g) return false;
+    }
+    return true;
+  }
+
+  /// Requests at or above our GOAWAY ID (RFC 9114 §5.2): held until the
+  /// peer has the GOAWAY (Chromium treats an earlier rejection as a
+  /// failure, not a retry), then reset with H3_REQUEST_REJECTED.
+  /// Returns true if [s] must not be processed.
+  bool _beyondGoAway(_H3RequestStream s) {
+    final g = _goAwaySent;
+    if (!isServer || g == null || s.id < g || s.headersDelivered) return false;
+    if (conn.streamAckedThrough(_localCtrlId, _goAwayEnd)) {
+      _streamError(s, _h3RequestRejected);
+    }
+    return true;
   }
 
   /// Send a MAX_PUSH_ID frame on our control stream raising the
@@ -1186,6 +1229,7 @@ class H3Connection {
   void _parseRequestStreams() {
     // A copy: a stream error removes the stream while we iterate.
     for (final s in _reqStreams.values.toList()) {
+      if (_isCancelledRequest(s.id) || _beyondGoAway(s)) continue;
       // Classify the bidi stream on its first varint. A
       // `WEBTRANSPORT_STREAM` (0x41) prefix marks a client-opened WT
       // bidi stream carrying raw bytes rather than H3 frames.
