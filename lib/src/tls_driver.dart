@@ -283,7 +283,9 @@ class TlsServerDriver {
           if (!_constantTimeEq(received, expected)) {
             throw StateError('client Finished verify_data mismatch');
           }
-          conn.spaces.dropEpochState(Epoch.initial);
+          // The server's handshake is confirmed on completion (RFC 9001
+          // §4.1.2); Initial and Handshake keys go per §4.9.
+          conn.confirmHandshake();
           _completedHandshake = true;
           advanced = true;
         }
@@ -766,7 +768,7 @@ class TlsClientDriver {
           );
 
           _processedHandshakeFlight = true;
-          conn.spaces.dropEpochState(Epoch.initial);
+          conn.discardEpoch(Epoch.initial);
           _completedHandshake = true;
           advanced = true;
         }
