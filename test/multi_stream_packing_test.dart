@@ -14,6 +14,8 @@ import 'package:dart_quiche/src/handshake_keys.dart';
 import 'package:dart_quiche/src/tls_driver.dart';
 import 'package:test/test.dart';
 
+import '_packet_test_helpers.dart';
+
 ({Connection client, Connection server}) _handshake() {
   final dcid = Uint8List.fromList(const [
     0x83, 0x94, 0xc8, 0xf0, 0x3e, 0x51, 0x57, 0x08, //
@@ -59,6 +61,21 @@ import 'package:test/test.dart';
   return (client: client, server: server);
 }
 
+List<int> _streamOrder(Connection receiver, Uint8List packet) {
+  final decrypted = decryptShortHeaderPacket(
+    wire: packet,
+    dcidLen: receiver.localCid.length,
+    open: receiver.spaces.crypto(Epoch.application).cryptoOpen!,
+  );
+  final cursor = Octets.withSlice(decrypted.payload);
+  final ids = <int>[];
+  while (cursor.cap > 0) {
+    final frame = Frame.fromBytes(cursor, PacketType.short);
+    if (frame is StreamFrame) ids.add(frame.streamId);
+  }
+  return ids;
+}
+
 /// Counts how many distinct stream ids appear in STREAM frames inside
 /// the decrypted application-epoch packet [pkt] when delivered to [rx].
 int _distinctStreamsInPacket(Connection rx, Uint8List pkt) {
@@ -80,6 +97,70 @@ int _distinctStreamsInPacket(Connection rx, Uint8List pkt) {
 }
 
 void main() {
+  test('default urgency precedes urgency seven', () {
+    final (:client, :server) = _handshake();
+    server.streamSend(0, Uint8List(4000));
+    server.streamSend(4, Uint8List(4000));
+    server.setStreamPriority(4, urgency: 7);
+    expect(_streamOrder(client, server.send(Epoch.application)!).first, 0);
+  });
+
+  test('critical traffic preserves the response group cursor', () {
+    final (:client, :server) = _handshake();
+    for (final id in [0, 4]) {
+      server.streamSend(id, Uint8List(4000));
+    }
+    expect(_streamOrder(client, server.send(Epoch.application)!).first, 0);
+    server.streamSend(3, Uint8List(16));
+    server.setStreamPriority(3, urgency: 0);
+    expect(_streamOrder(client, server.send(Epoch.application)!), [3, 4]);
+  });
+
+  test('higher urgency precedes the round-robin cursor', () {
+    final (:client, :server) = _handshake();
+    for (final id in [0, 4, 8]) {
+      server.streamSend(id, Uint8List(4000));
+    }
+    expect(_streamOrder(client, server.send(Epoch.application)!).first, 0);
+    server.setStreamPriority(8, urgency: 0);
+    expect(_streamOrder(client, server.send(Epoch.application)!).first, 8);
+  });
+
+  test('same-urgency streams rotate without admitting lower urgency first', () {
+    final (:client, :server) = _handshake();
+    server.streamSend(0, Uint8List(4000));
+    for (final id in [3, 7]) {
+      server.streamSend(id, Uint8List(4000));
+      server.setStreamPriority(id, urgency: 0);
+    }
+    final firstIds = <int>[];
+    for (var index = 0; index < 3; index++) {
+      final order = _streamOrder(client, server.send(Epoch.application)!);
+      firstIds.add(order.first);
+      expect(order, isNot(contains(0)));
+    }
+    expect(firstIds, [3, 7, 3]);
+  });
+
+  test('lower urgency progresses after high-priority bytes drain', () {
+    final (:client, :server) = _handshake();
+    server.streamSend(3, Uint8List(16));
+    server.setStreamPriority(3, urgency: 0);
+    server.streamSend(0, Uint8List(2000));
+    expect(_streamOrder(client, server.send(Epoch.application)!), [3, 0]);
+    expect(_streamOrder(client, server.send(Epoch.application)!), [0]);
+  });
+
+  test('invalid urgency does not create a stream', () {
+    final (:server, :client) = _handshake();
+    for (final urgency in [-1, 8]) {
+      expect(() => server.setStreamPriority(0, urgency: urgency),
+          throwsArgumentError);
+    }
+    expect(server.streamIds, isNot(contains(0)));
+    expect(client.streamIds, isEmpty);
+  });
+
   test('server packs three flushable streams into one packet', () {
     final (:client, :server) = _handshake();
 

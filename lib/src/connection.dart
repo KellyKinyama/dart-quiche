@@ -104,11 +104,10 @@ class Connection {
   final Map<int, Stream> _streams = {};
   final Map<int, RangeSet> _collectedStreamSequences = {};
 
-  /// Round-robin cursor over flushable application streams. `send()`
-  /// starts its scan from this index so consecutive packets give each
-  /// stream a fair turn at the wire instead of starving non-first
-  /// streams (RFC 9000 §2.3 fairness guidance).
-  int _streamRrCursor = 0;
+  /// Round-robin cursors within each urgency group. Higher urgency wins
+  /// across groups; consecutive packets rotate peers within a group
+  /// (RFC 9000 §2.3 fairness guidance).
+  final Map<int, int> _streamRrCursors = {};
 
   /// Largest connection-level send credit the peer has granted via
   /// MAX_DATA; stream emission is bounded by the remaining unique-offset
@@ -1292,7 +1291,7 @@ class Connection {
     }
 
     // Stage 3: drain flushable application streams into STREAM frames
-    // in round-robin order, packing as many as fit within
+    // by urgency, rotating within each priority and packing as many as fit within
     // `_streamFramesPayloadBudget` (only valid in the application
     // epoch). The cursor advances past every stream we visit so the
     // *next* `send()` call starts from a different stream — preventing
@@ -1301,13 +1300,24 @@ class Connection {
     if (epoch == Epoch.application &&
         !congestionLimited &&
         _streams.isNotEmpty) {
-      final ids = _streams.keys.toList()..sort();
+      final byUrgency = <int, List<int>>{};
+      for (final stream in _streams.values) {
+        byUrgency.putIfAbsent(stream.urgency, () => []).add(stream.id);
+      }
+      final urgencies = byUrgency.keys.toList()..sort();
+      final ids = <int>[];
+      for (final urgency in urgencies) {
+        final group = byUrgency[urgency]!..sort();
+        final start = (_streamRrCursors[urgency] ?? 0) % group.length;
+        for (var index = 0; index < group.length; index++) {
+          ids.add(group[(start + index) % group.length]);
+        }
+      }
       var streamPayloadUsed = 0;
       // Visit every stream exactly once per call, starting from the
       // cursor. We re-emit one frame per visit; further bytes on the
       // same stream will be drained on subsequent `send()` calls.
-      for (var i = 0; i < ids.length; i++) {
-        final id = ids[(_streamRrCursor + i) % ids.length];
+      for (final id in ids) {
         final s = _streams[id]!;
         if (!s.isFlushable()) continue;
         if (streamFrames.length >= _maxStreamFramesPerPacket) break;
@@ -1351,8 +1361,11 @@ class Connection {
       if (streamFrames.isNotEmpty) {
         // Advance cursor past the last stream we emitted from, so the
         // next call rotates to a different starting point.
-        final lastId = streamFrames.last.streamId;
-        _streamRrCursor = (ids.indexOf(lastId) + 1) % ids.length;
+        for (final frame in streamFrames) {
+          final urgency = _streams[frame.streamId]!.urgency;
+          final group = byUrgency[urgency]!;
+          _streamRrCursors[urgency] = (group.indexOf(frame.streamId) + 1) % group.length;
+        }
       }
     }
 
@@ -1881,6 +1894,7 @@ class Connection {
       local: isLocal,
       maxWindow: _appStreamMaxData,
       seq: id,
+      urgency: 3,
     );
     _streams[id] = s;
     // Track how many streams the peer has opened so [send] can replenish
@@ -1900,6 +1914,15 @@ class Connection {
   /// [send] with `Epoch.application` will drain it into STREAM frames.
   int streamSend(int id, Uint8List data, {bool fin = false}) {
     return _getOrCreateStream(id).send.write(data, fin);
+  }
+
+  void setStreamPriority(int id, {required int urgency}) {
+    if (urgency < 0 || urgency > 7) {
+      throw ArgumentError.value(urgency, 'urgency', 'must be between 0 and 7');
+    }
+    final stream = _getOrCreateStream(id);
+    stream.urgency = urgency;
+    stream.priorityKey.urgency = urgency;
   }
 
   /// Remove fully-closed streams (recv fin consumed + send fully acked, per

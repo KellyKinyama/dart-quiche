@@ -361,6 +361,9 @@ class H3Connection {
       _localQDecId,
       Uint8List.fromList(const [qpackDecoderStreamTypeId]),
     );
+    for (final id in [_localCtrlId, _localQEncId, _localQDecId]) {
+      conn.setStreamPriority(id, urgency: 0);
+    }
 
     // Write an initial SETTINGS frame on the control stream. We
     // advertise H3_DATAGRAM=1 (RFC 9297) and

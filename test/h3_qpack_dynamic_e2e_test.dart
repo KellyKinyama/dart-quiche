@@ -77,6 +77,35 @@ List<H3Event> _drain(H3Connection h3) {
 }
 
 void main() {
+  for (final isServer in [false, true]) {
+    test('HTTP/3 critical streams precede response data server=$isServer', () {
+      final transport = _handshake();
+      final sender = isServer ? transport.server : transport.client;
+      final receiver = isServer ? transport.client : transport.server;
+      sender.streamSend(0, Uint8List(4000));
+      if (isServer) {
+        H3Connection.server(sender);
+      } else {
+        H3Connection.client(sender);
+      }
+      final packet = sender.send(Epoch.application)!;
+      final decrypted = decryptShortHeaderPacket(
+        wire: packet,
+        dcidLen: receiver.localCid.length,
+        open: receiver.spaces.crypto(Epoch.application).cryptoOpen!,
+      );
+      final cursor = Octets.withSlice(decrypted.payload);
+      final ids = <int>[];
+      while (cursor.cap > 0) {
+        final frame = Frame.fromBytes(cursor, PacketType.short);
+        if (frame is StreamFrame) ids.add(frame.streamId);
+      }
+      final base = isServer ? 3 : 2;
+      expect(ids.take(3), [base, base + 4, base + 8]);
+      expect(ids.last, 0);
+    });
+  }
+
   for (final (streamId, payload, expected, wireCode) in [
     (6, [0], H3Error.qpackEncoderStreamError, 0x201),
     (10, [0], H3Error.qpackDecoderStreamError, 0x202),
