@@ -1031,6 +1031,9 @@ class Connection {
         // further packets on this connection.
         _isDraining = true;
         _pendingClose = null;
+        peerCloseErrorCode =
+            frame is ConnectionCloseFrame ? frame.errorCode : (frame as ApplicationCloseFrame).errorCode;
+        peerCloseIsApp = frame is ApplicationCloseFrame;
       }
     }
 
@@ -2208,6 +2211,12 @@ class Connection {
   /// still parsed for additional CC frames but their contents are
   /// otherwise ignored by the application layer.
   bool get isDraining => _isDraining;
+
+  /// The error code of the CONNECTION_CLOSE the peer sent, once one was
+  /// received; [peerCloseIsApp] tells whether it was an application close
+  /// (frame type 0x1d) rather than a transport one (0x1c).
+  int? peerCloseErrorCode;
+  bool peerCloseIsApp = false;
 
   /// Client-side: peer has confirmed the handshake via HANDSHAKE_DONE.
   /// Server-side: always returns false (the server is the one who

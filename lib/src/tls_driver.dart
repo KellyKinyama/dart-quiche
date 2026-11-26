@@ -59,16 +59,26 @@ class TlsServerDriver {
   /// parameter in EncryptedExtensions.
   final Uint8List originalDcid;
 
-  /// ALPN protocol the server advertises in EncryptedExtensions
-  /// (RFC 7301 §3.2). Defaults to `'h3'`. The server does not yet
-  /// negotiate against the client's offered list — it simply asserts
-  /// this string back to the peer. Use a non-`'h3'` value (e.g.
+  /// ALPN protocol the server supports when [alpns] is not given
+  /// (RFC 7301 §3.2). Defaults to `'h3'`. Use a non-`'h3'` value (e.g.
   /// `'xmpp-client'` per XEP-0467) for non-HTTP/3 deployments.
   final String alpn;
+
+  /// The server's ALPN protocols in preference order ([alpn] alone when
+  /// null). The first one the client also offers is selected; a client
+  /// that offers none of them fails with `no_application_protocol`.
+  final List<String>? alpns;
+
+  List<String> get _preference => alpns ?? [alpn];
 
   bool _processedCh = false;
   bool _sentFlight = false;
   bool _completedHandshake = false;
+  bool _failed = false;
+  String? _selectedAlpn;
+  // CRYPTO bytes received but not yet parsed, per epoch.
+  final BytesBuilder _initialIn = BytesBuilder();
+  final BytesBuilder _handshakeIn = BytesBuilder();
   bool _zeroRttAccepted = false;
   Algorithm? _earlyAlg;
   Uint8List? _earlyClientTrafficSecret;
@@ -90,14 +100,18 @@ class TlsServerDriver {
     required this.serverCert,
     required this.originalDcid,
     this.alpn = 'h3',
+    this.alpns,
     TlsServerHandshake? tls,
     this.ticketStore,
   }) : tls = tls ?? TlsServerHandshake();
 
-  /// The negotiated ALPN once the server has staged its handshake
-  /// flight (EncryptedExtensions has been sent). Returns the configured
-  /// [alpn] string after [flightStaged] becomes true, otherwise null.
-  String? get negotiatedAlpn => _sentFlight ? alpn : null;
+  /// The ALPN protocol selected from the client's offer, once the server
+  /// has staged its handshake flight; otherwise null.
+  String? get negotiatedAlpn => _sentFlight ? _selectedAlpn : null;
+
+  /// True when the handshake was refused (no common ALPN protocol); the
+  /// connection has a CONNECTION_CLOSE queued.
+  bool get failed => _failed;
 
   /// True once the server has finished installing handshake-traffic +
   /// application-traffic keys.
@@ -119,16 +133,30 @@ class TlsServerDriver {
   bool poll() {
     var advanced = false;
 
-    if (!_processedCh) {
-      final recv = conn.spaces.crypto(Epoch.initial).cryptoStream.recv;
-      if (recv.ready()) {
-        final scratch = Uint8List(4096);
-        final (n, _) = recv.emit(scratch);
-        if (n > 0) {
-          final chBytes = Uint8List.fromList(
-            Uint8List.sublistView(scratch, 0, n),
-          );
-          final sh = tls.acceptClientHello(chBytes);
+    if (!_processedCh && !_failed) {
+      _drainCrypto(conn, Epoch.initial, _initialIn);
+      final chBytes = _takeHandshakeMessage(_initialIn);
+      if (chBytes != null) {
+        {
+          if (chBytes[0] != 0x01) {
+            throw StateError('expected ClientHello (type 0x01), got 0x${chBytes[0].toRadixString(16)}');
+          }
+          final sh = tls.acceptClientHello(Uint8List.fromList(chBytes));
+          // RFC 9001 §8.1 / RFC 7301 §3.2: pick the first protocol we
+          // prefer that the client offered; with none (or no ALPN
+          // extension at all) the handshake fails with
+          // no_application_protocol, before any ServerHello is sent.
+          final offered = tls.peerClientHello?.alpnProtocols ?? const <String>[];
+          final selected = _preference.where(offered.contains).firstOrNull;
+          if (selected == null) {
+            _failed = true;
+            conn.close(
+              errorCode: 0x0100 + 120, // CRYPTO_ERROR(no_application_protocol)
+              reason: Uint8List.fromList('no common ALPN; offered $offered'.codeUnits),
+            );
+            return true;
+          }
+          _selectedAlpn = selected;
 
           conn.spaces
               .crypto(Epoch.initial)
@@ -186,7 +214,7 @@ class TlsServerDriver {
         serverCert: serverCert,
         originalDestinationCid: originalDcid,
         initialSourceCid: conn.localCid,
-        alpn: alpn,
+        alpn: _selectedAlpn!,
       );
       final flightThroughCv = Uint8List.fromList([
         ...flight.encryptedExtensions,
@@ -255,17 +283,14 @@ class TlsServerDriver {
     }
 
     if (_sentFlight && !_completedHandshake) {
-      final recv = conn.spaces.crypto(Epoch.handshake).cryptoStream.recv;
-      if (recv.ready()) {
-        final scratch = Uint8List(4096);
-        final (n, _) = recv.emit(scratch);
-        if (n > 0) {
-          final fin = Uint8List.fromList(Uint8List.sublistView(scratch, 0, n));
-          if (fin.isEmpty || fin[0] != 0x14) {
+      _drainCrypto(conn, Epoch.handshake, _handshakeIn);
+      final fin = _takeHandshakeMessage(_handshakeIn);
+      if (fin != null) {
+        {
+          if (fin[0] != 0x14) {
             throw StateError('expected client Finished (type 0x14)');
           }
-          final bodyLen = (fin[1] << 16) | (fin[2] << 8) | fin[3];
-          final body = Uint8List.sublistView(fin, 4, 4 + bodyLen);
+          final body = Uint8List.sublistView(fin, 4);
           final received = FinishedMessage.parse(
             QuicBuffer(data: Uint8List.fromList(body)),
           ).verifyData;
@@ -851,6 +876,39 @@ class TlsClientDriver {
     }
     return null;
   }
+}
+
+/// Largest handshake message the server accepts (a ClientHello with
+/// post-quantum key shares is about 1.5 KiB; this leaves room for large
+/// PSK and extension lists while bounding what a peer can make us buffer).
+const int _maxHandshakeMessage = 64 * 1024;
+
+/// Moves every contiguous CRYPTO byte received in [epoch] into [into].
+void _drainCrypto(Connection conn, Epoch epoch, BytesBuilder into) {
+  final recv = conn.spaces.crypto(epoch).cryptoStream.recv;
+  final scratch = Uint8List(16384);
+  while (recv.ready()) {
+    final (n, _) = recv.emit(scratch);
+    if (n == 0) break;
+    into.add(Uint8List.sublistView(scratch, 0, n));
+  }
+}
+
+/// Removes and returns the first complete handshake message (header and
+/// body, RFC 8446 §4) buffered in [buf], or null while it is still
+/// incomplete: a message can span several CRYPTO frames and packets (a
+/// ClientHello with an X25519MLKEM768 share does not fit in one Initial).
+Uint8List? _takeHandshakeMessage(BytesBuilder buf) {
+  if (buf.length < 4) return null;
+  final bytes = buf.toBytes();
+  final len = (bytes[1] << 16) | (bytes[2] << 8) | bytes[3];
+  if (len > _maxHandshakeMessage) {
+    throw StateError('TLS handshake message of $len bytes exceeds $_maxHandshakeMessage');
+  }
+  if (bytes.length < 4 + len) return null;
+  buf.clear();
+  if (bytes.length > 4 + len) buf.add(Uint8List.sublistView(bytes, 4 + len));
+  return Uint8List.sublistView(bytes, 0, 4 + len);
 }
 
 /// Walks a TLS-message-concatenated buffer ([bytes]) and returns one
