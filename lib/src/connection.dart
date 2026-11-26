@@ -145,6 +145,12 @@ class Connection {
   /// HANDSHAKE_DONE frame.
   bool _handshakeConfirmed = false;
 
+  /// Packet-number spaces whose keys have been discarded (RFC 9001 §4.9).
+  final Set<Epoch> _discardedEpochs = {};
+
+  /// Server-side: handshake confirmed; Handshake keys go once no ACK is owed.
+  bool _handshakeDiscardPending = false;
+
   /// Client-side: true while the application-epoch Seal currently
   /// installed is the 0-RTT (early-data) Seal rather than the
   /// post-handshake 1-RTT Seal. While set, `send(Epoch.application)`
@@ -628,9 +634,43 @@ class Connection {
     final appKeys = spaces.crypto(Epoch.application).hasKeys();
     return HandshakeStatus(
       hasHandshakeKeys: hsKeys,
-      peerVerifiedAddress: hsKeys,
+      // Discarding Handshake keys does not un-validate the address.
+      peerVerifiedAddress: hsKeys || _discardedEpochs.contains(Epoch.handshake),
       completed: appKeys,
     );
+  }
+
+  /// Discards the keys and recovery state of [epoch] (RFC 9001 §4.9,
+  /// RFC 9002 §6.4). Its unacknowledged packets leave bytes in flight and
+  /// stop arming PTO, and later packets for it are dropped. Idempotent.
+  void discardEpoch(Epoch epoch) {
+    if (epoch == Epoch.application || !_discardedEpochs.add(epoch)) return;
+    spaces.dropEpochState(epoch);
+    _undecryptable[epoch]?.clear();
+    recovery.onPktNumSpaceDiscarded(
+      epoch: epoch,
+      handshakeStatus: _handshakeStatus(),
+      now: DateTime.now(),
+    );
+  }
+
+  /// True once [discardEpoch] has run for [epoch].
+  bool isEpochDiscarded(Epoch epoch) => _discardedEpochs.contains(epoch);
+
+  /// Server-side: the handshake is complete and therefore confirmed (RFC
+  /// 9001 §4.1.2). Initial keys go now; Handshake keys go (§4.9.2) as soon
+  /// as the ACK for the client's Finished has been sent.
+  void confirmHandshake() {
+    discardEpoch(Epoch.initial);
+    _handshakeDiscardPending = true;
+    _maybeDiscardHandshake();
+  }
+
+  void _maybeDiscardHandshake() {
+    if (!_handshakeDiscardPending) return;
+    if (spaces.spaces(Epoch.handshake).ackElicited) return;
+    _handshakeDiscardPending = false;
+    discardEpoch(Epoch.handshake);
   }
 
   /// Demultiplex, decrypt, and frame-out a single received QUIC packet.
@@ -675,6 +715,7 @@ class Connection {
     }
 
     final epoch = _epochFor(hdr.ty);
+    if (_discardedEpochs.contains(epoch)) throw QuicError.done;
     final cc = spaces.crypto(epoch);
     final open = cc.cryptoOpen;
     if (open == null) {
@@ -841,8 +882,12 @@ class Connection {
         _onAckFrame(epoch, frame);
       } else if (frame is HandshakeDoneFrame) {
         // RFC 9001 §4.1.2: server-only frame; receipt confirms the
-        // handshake to the client and allows it to drop Handshake keys.
-        if (!isServer) _handshakeConfirmed = true;
+        // handshake to the client, which then discards Handshake keys
+        // (§4.9.2).
+        if (!isServer) {
+          _handshakeConfirmed = true;
+          discardEpoch(Epoch.handshake);
+        }
       } else if (frame is ResetStreamFrame) {
         // RFC 9000 §3.2: incoming RESET_STREAM closes the receive
         // half abruptly with the peer-declared final size.
@@ -1519,6 +1564,7 @@ class Connection {
 
     space.onPacketSent(pn);
     space.ackElicited = false;
+    if (epoch == Epoch.handshake) _maybeDiscardHandshake();
 
     if (qlog != null) {
       final qframes = <Map<String, Object?>>[
