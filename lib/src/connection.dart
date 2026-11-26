@@ -23,6 +23,7 @@ import 'frame.dart';
 import 'handshake_keys.dart';
 import 'legacy_recovery.dart';
 import 'octets.dart';
+import 'path.dart' show minClientInitialLen;
 import 'packet.dart';
 import 'packet_type.dart';
 import 'pkt_num_space.dart' show PktNumSpace;
@@ -1208,17 +1209,20 @@ class Connection {
     // RFC 9000 §10.2.2 — draining: silently drop send attempts.
     if (_isDraining) return null;
 
-    // RFC 9000 §8.1 — server-side anti-amplification: stop generating
-    // before we exceed 3× the bytes received from an unvalidated peer.
-    // Generating-then-dropping would leak the consumed CRYPTO/STREAM
-    // offsets, so we bail at the top instead. As _bytesReceived grows
-    // (peer retransmits, sends a fresh Initial), the cap reopens and
-    // the next send() picks up where this one left off.
-    if (isServer &&
-        !_addressValidated &&
-        _bytesSent >= kMaxAmplificationFactor * _bytesReceived) {
-      return null;
-    }
+    // RFC 9000 §8.1 — server-side anti-amplification: never send more
+    // than 3× the bytes received from an unvalidated peer. Generating-
+    // then-dropping would leak the consumed CRYPTO/STREAM offsets, so we
+    // bail at the top when nothing fits, and otherwise build a datagram
+    // no larger than what remains (D17). As _bytesReceived grows (peer
+    // retransmits, sends a fresh Initial), the cap reopens and the next
+    // send() picks up where this one left off.
+    final amplificationLimited = isServer && !_addressValidated;
+    final allowance = amplificationLimited
+        ? kMaxAmplificationFactor * _bytesReceived - _bytesSent
+        : recovery.maxDatagramSize;
+    if (allowance <= 0) return null;
+    final datagramLimit =
+        allowance < recovery.maxDatagramSize ? allowance : recovery.maxDatagramSize;
 
     final cc = spaces.crypto(epoch);
     final seal = cc.cryptoSeal;
@@ -1248,9 +1252,12 @@ class Connection {
     final headerBudget = epoch == Epoch.application && !_zeroRttSendActive
         ? 1 + dcid.length + 4 + 16
         : dcid.length + localCid.length + (_initialToken?.length ?? 0) + 128;
-    var payloadAvailable = recovery.maxDatagramSize -
+    var payloadAvailable = datagramLimit -
         headerBudget -
         (ackFrame?.wireLen() ?? 0);
+    // headerBudget over-estimates the header, so a datagram built within
+    // payloadAvailable never exceeds datagramLimit.
+    if (amplificationLimited && payloadAvailable < 0) return null;
     bool reserveFrame(Frame frame) {
       final length = frame.wireLen();
       if (length > payloadAvailable) return false;
@@ -1534,6 +1541,7 @@ class Connection {
     var pmtudProbeArmed = false;
     if (pktType == PacketType.short &&
         !congestionLimited &&
+        !amplificationLimited &&
         discoverPmtu &&
         pmtud.getProbeSize() <= recovery.cwndAvailable() &&
         !_zeroRttSendActive &&
@@ -1592,6 +1600,23 @@ class Connection {
         ? (_initialToken ?? Uint8List(0))
         : null;
     final tokenLen = initialToken?.length ?? 0;
+
+    // RFC 9000 §14.1: a client MUST pad datagrams carrying ack-eliciting
+    // Initial packets to at least 1200 bytes; a server's anti-amplification
+    // allowance (§8.1) is three times what it receives.
+    PaddingFrame? initialPadFrame;
+    final initialAckEliciting = cryptoFrame != null || pingFrame != null ||
+        ctrlFrames.isNotEmpty || streamFrames.isNotEmpty;
+    if (!isServer && pktType == PacketType.initial && initialAckEliciting) {
+      final headerLen = 1 + 4 + 1 + dcid.length + 1 + localCid.length +
+          varintLen(tokenLen) + tokenLen + 2 + pnLen;
+      final padNeeded = minClientInitialLen - (headerLen + payloadLen + 16);
+      if (padNeeded > 0) {
+        initialPadFrame = PaddingFrame(padNeeded);
+        payloadLen += padNeeded;
+      }
+    }
+
     final buf = Uint8List(
       payloadLen + dcid.length + localCid.length + tokenLen + 128,
     );
@@ -1632,6 +1657,7 @@ class Connection {
       f.toBytes(w);
     }
     if (pmtudPadFrame != null) pmtudPadFrame.toBytes(w);
+    if (initialPadFrame != null) initialPadFrame.toBytes(w);
 
     final totalLen = encryptPkt(
       Octets.withSlice(buf),
