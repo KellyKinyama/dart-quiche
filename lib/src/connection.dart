@@ -16,6 +16,7 @@ import 'dart:math';
 
 import 'config.dart' show kMaxAmplificationFactor;
 import 'crypto.dart';
+import 'crypto_context.dart' show CryptoContext;
 import 'error.dart';
 import 'flowcontrol.dart';
 import 'frame.dart';
@@ -24,6 +25,7 @@ import 'legacy_recovery.dart';
 import 'octets.dart';
 import 'packet.dart';
 import 'packet_type.dart';
+import 'pkt_num_space.dart' show PktNumSpace;
 import 'pkt_num_space_map.dart';
 import 'pmtud.dart';
 import 'pacer.dart';
@@ -855,6 +857,42 @@ class Connection {
     }
 
     final fr = Octets.withSlice(plaintext);
+    try {
+      _processFrames(fr, hdr, epoch, space, cc);
+    } on QuicError catch (e) {
+      // A peer's protocol violation closes the connection with the
+      // matching transport error (RFC 9000 §20.1); the error still
+      // reaches the caller, as before.
+      final code = _transportErrorCode(e);
+      if (code != null) close(errorCode: code);
+      rethrow;
+    }
+
+    return ConnectionRecvInfo(
+      epoch: epoch,
+      packetType: hdr.ty,
+      pktNum: fullPn,
+      bytesRead: buf.length,
+      sourceCid: hdr.ty == PacketType.short ? null : hdr.scid,
+    );
+  }
+
+  /// The RFC 9000 §20.1 transport error code for a protocol violation
+  /// found while processing a peer's frames; null for errors that are not
+  /// the peer's fault (or are handled elsewhere).
+  static int? _transportErrorCode(QuicError e) => switch (e.code) {
+        'FlowControl' => 0x03, // FLOW_CONTROL_ERROR
+        'StreamLimit' => 0x04, // STREAM_LIMIT_ERROR
+        'InvalidStreamState' => 0x05, // STREAM_STATE_ERROR
+        'FinalSize' => 0x06, // FINAL_SIZE_ERROR
+        'InvalidFrame' || 'BufferTooShort' || 'InvalidVarint' => 0x07, // FRAME_ENCODING_ERROR
+        'InvalidTransportParam' => 0x08, // TRANSPORT_PARAMETER_ERROR
+        'IdLimit' => 0x09, // CONNECTION_ID_LIMIT_ERROR
+        'InvalidPacket' || 'InvalidState' => 0x0a, // PROTOCOL_VIOLATION
+        _ => null,
+      };
+
+  void _processFrames(Octets fr, Header hdr, Epoch epoch, PktNumSpace space, CryptoContext cc) {
     while (fr.cap > 0) {
       final frame = Frame.fromBytes(fr, hdr.ty);
       if (_isAckEliciting(frame)) {
@@ -1040,14 +1078,6 @@ class Connection {
         peerCloseIsApp = frame is ApplicationCloseFrame;
       }
     }
-
-    return ConnectionRecvInfo(
-      epoch: epoch,
-      packetType: hdr.ty,
-      pktNum: fullPn,
-      bytesRead: buf.length,
-      sourceCid: hdr.ty == PacketType.short ? null : hdr.scid,
-    );
   }
 
   /// Process a UDP datagram that may carry one or more coalesced QUIC
