@@ -107,9 +107,8 @@ class Connection {
   final Map<int, Stream> _streams = {};
   final Map<int, RangeSet> _collectedStreamSequences = {};
 
-  /// Round-robin cursors within each urgency group. Higher urgency wins
-  /// across groups; consecutive packets rotate peers within a group
-  /// (RFC 9000 §2.3 fairness guidance).
+  /// The last incremental stream served in each urgency group; the next
+  /// packet starts after it, so peers rotate within a group (RFC 9218).
   final Map<int, int> _streamRrCursors = {};
 
   /// Largest connection-level send credit the peer has granted via
@@ -1428,24 +1427,39 @@ class Connection {
     }
 
     // Stage 3: drain flushable application streams into STREAM frames
-    // by urgency, rotating within each priority and packing as many as fit within
+    // in priority order (D13, RFC 9218), packing as many as fit within
     // `_streamFramesPayloadBudget` (only valid in the application
-    // epoch). The cursor advances past every stream we visit so the
-    // *next* `send()` call starts from a different stream — preventing
-    // any one stream from monopolising the wire.
+    // epoch). Only flushable streams are ordered, so idle streams cost
+    // one check per packet. Incremental streams rotate: the next
+    // `send()` call starts after the last one served.
     final streamFrames = <StreamFrame>[];
     if (epoch == Epoch.application &&
         !congestionLimited &&
         _streams.isNotEmpty) {
-      final byUrgency = <int, List<int>>{};
-      for (final stream in _streams.values) {
-        byUrgency.putIfAbsent(stream.urgency, () => []).add(stream.id);
-      }
-      final urgencies = byUrgency.keys.toList()..sort();
+      final flushable = <Stream>[
+        for (final stream in _streams.values)
+          if (stream.isFlushable()) stream,
+      ];
+      flushable.sort((a, b) {
+        if (a.urgency != b.urgency) return a.urgency - b.urgency;
+        if (a.incremental != b.incremental) return a.incremental ? 1 : -1;
+        return a.id - b.id;
+      });
       final ids = <int>[];
-      for (final urgency in urgencies) {
-        final group = byUrgency[urgency]!..sort();
-        final start = (_streamRrCursors[urgency] ?? 0) % group.length;
+      var i = 0;
+      while (i < flushable.length) {
+        final urgency = flushable[i].urgency;
+        while (i < flushable.length && flushable[i].urgency == urgency && !flushable[i].incremental) {
+          ids.add(flushable[i++].id);
+        }
+        final group = <int>[];
+        while (i < flushable.length && flushable[i].urgency == urgency) {
+          group.add(flushable[i++].id);
+        }
+        if (group.isEmpty) continue;
+        final cursor = _streamRrCursors[urgency];
+        var start = cursor == null ? 0 : group.indexWhere((id) => id > cursor);
+        if (start < 0) start = 0;
         for (var index = 0; index < group.length; index++) {
           ids.add(group[(start + index) % group.length]);
         }
@@ -1500,14 +1514,9 @@ class Connection {
         streamPayloadUsed += frame.wireLen();
         _chargeNewStreamBytes(s.id, off, n);
       }
-      if (streamFrames.isNotEmpty) {
-        // Advance cursor past the last stream we emitted from, so the
-        // next call rotates to a different starting point.
-        for (final frame in streamFrames) {
-          final urgency = _streams[frame.streamId]!.urgency;
-          final group = byUrgency[urgency]!;
-          _streamRrCursors[urgency] = (group.indexOf(frame.streamId) + 1) % group.length;
-        }
+      for (final frame in streamFrames) {
+        final s = _streams[frame.streamId]!;
+        if (s.incremental) _streamRrCursors[s.urgency] = s.id;
       }
     }
 
@@ -2093,13 +2102,19 @@ class Connection {
     return _getOrCreateStream(id).send.write(data, fin);
   }
 
-  void setStreamPriority(int id, {required int urgency}) {
+  /// RFC 9218 priority: lower urgency goes first; within an urgency,
+  /// non-incremental streams are served one at a time in stream-ID order,
+  /// then incremental streams share the wire round-robin.
+  void setStreamPriority(int id, {required int urgency, bool incremental = true}) {
     if (urgency < 0 || urgency > 7) {
       throw ArgumentError.value(urgency, 'urgency', 'must be between 0 and 7');
     }
     final stream = _getOrCreateStream(id);
     stream.urgency = urgency;
-    stream.priorityKey.urgency = urgency;
+    stream.incremental = incremental;
+    stream.priorityKey
+      ..urgency = urgency
+      ..incremental = incremental;
   }
 
   /// Remove fully-closed streams (recv fin consumed + send fully acked, per
