@@ -546,6 +546,14 @@ class QpackDecoder {
     final base = negBase
         ? reqInsertCount - deltaBase - 1
         : reqInsertCount + deltaBase;
+    // RFC 9204 §4.5.1.2: Base cannot be negative.
+    if (base < 0) throw QpackError.decompressionFailed;
+    // §2.2.3: a reference must name an entry below the Required Insert
+    // Count (so a section with count 0 references no dynamic entry).
+    _DynEntry dyn(int absIdx) {
+      if (absIdx < 0 || absIdx >= reqInsertCount) throw QpackError.decompressionFailed;
+      return _dyn.lookupAbsolute(absIdx);
+    }
 
     while (b.cap > 0) {
       final first = b.peekU8();
@@ -561,8 +569,7 @@ class QpackDecoder {
             name = entry.$1;
             value = entry.$2;
           } else {
-            final absIdx = base - 1 - index;
-            final e = _dyn.lookupAbsolute(absIdx);
+            final e = dyn(base - 1 - index);
             name = e.name;
             value = e.value;
           }
@@ -572,7 +579,7 @@ class QpackDecoder {
 
         case _Representation.indexedWithPostBase:
           final index = decodeInt(b, 4);
-          final e = _dyn.lookupAbsolute(base + index);
+          final e = dyn(base + index);
           left = _shrinkLeft(left, e.name.length + e.value.length);
           out.add(H3Header(e.name, e.value));
           break;
@@ -598,8 +605,7 @@ class QpackDecoder {
           if (s) {
             name = _lookupStaticByIndex(nameIdx).$1;
           } else {
-            final absIdx = base - 1 - nameIdx;
-            name = _dyn.lookupAbsolute(absIdx).name;
+            name = dyn(base - 1 - nameIdx).name;
           }
           left = _shrinkLeft(left, name.length + value.length);
           out.add(H3Header(name, value));
@@ -610,7 +616,7 @@ class QpackDecoder {
           // post-base name index with an H flag at bit 3.
           final nameIdx = decodeInt(b, 3);
           final value = decodeStr(b);
-          final name = _dyn.lookupAbsolute(base + nameIdx).name;
+          final name = dyn(base + nameIdx).name;
           left = _shrinkLeft(left, name.length + value.length);
           out.add(H3Header(name, value));
           break;
@@ -640,7 +646,11 @@ class QpackDecoder {
     final maxValue = _dyn.insertCount + maxEntries;
     final maxWrapped = (maxValue ~/ fullRange) * fullRange;
     var ric = maxWrapped + enc - 1;
-    if (ric > maxValue) ric -= fullRange;
+    if (ric > maxValue) {
+      // §4.5.1.1: a value that wraps cannot be at or below FullRange.
+      if (ric <= fullRange) throw QpackError.decompressionFailed;
+      ric -= fullRange;
+    }
     if (ric == 0 || ric > _dyn.insertCount + maxEntries) {
       throw QpackError.decompressionFailed;
     }
