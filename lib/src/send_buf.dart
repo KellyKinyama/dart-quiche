@@ -35,6 +35,10 @@ class SendBuf {
 
   int? _blockedAt;
   int? _finOff;
+  // FIN delivery, tracked apart from the data: a FIN may travel alone (a
+  // FIN-only write after the data was sent), be lost, and be acknowledged.
+  bool _finSent = false;
+  bool _finAcked = false;
   bool _shutdown = false;
 
   /// Acked offset ranges.
@@ -61,10 +65,19 @@ class SendBuf {
   /// True when the application has written through fin.
   bool isFin() => _finOff == _off;
 
-  /// True when all stream data has been acked.
+  /// True when the FIN must be sent and no data is waiting to carry it:
+  /// everything before the final size was emitted, and the FIN was not
+  /// sent yet or was lost.
+  bool finToSend() {
+    final f = _finOff;
+    return f != null && !_finSent && _error == null && offFront() == f && f <= _maxData;
+  }
+
+  /// True when all stream data and the FIN have been acked.
   bool isComplete() {
     final f = _finOff;
-    if (f == null) return false;
+    if (f == null || !_finAcked) return false;
+    if (f == 0) return true;
     if (_acked.length != 1) return false;
     final r = _acked.ranges.first;
     return r.start == 0 && r.end == f;
@@ -120,17 +133,11 @@ class SendBuf {
 
     if (effectiveFin) _finOff = maxOffWanted;
 
+    // A FIN-only write needs no buffer: finToSend() schedules the FIN.
+    if (len == 0) return 0;
+
     if (ackOff() >= maxOffWanted) {
       return data.length; // Treat as a successful no-op write.
-    }
-
-    if (len == 0) {
-      if (effectiveFin) {
-        // Still need to record a zero-length fin buffer so offFront
-        // and emit advance correctly.
-        _data.add(RangeBuf.from(Uint8List(0), _off, true));
-      }
-      return 0;
     }
 
     var offsetInData = 0;
@@ -189,6 +196,7 @@ class SendBuf {
     }
 
     final fin = _finOff == nextOff;
+    if (fin) _finSent = true;
     if (nextOff > _emitOff) _emitOff = nextOff;
     return (out.length - outLen, fin);
   }
@@ -201,12 +209,13 @@ class SendBuf {
     _blockedAt = v;
   }
 
-  void ack(int off, int len) {
+  void ack(int off, int len, {bool fin = false}) {
+    if (fin) _finAcked = true;
     _acked.insert(off, off + len);
   }
 
-  void ackAndDrop(int off, int len) {
-    ack(off, len);
+  void ackAndDrop(int off, int len, {bool fin = false}) {
+    ack(off, len, fin: fin);
     final aOff = ackOff();
     if (_data.isEmpty || off > aOff) return;
 
@@ -233,6 +242,8 @@ class SendBuf {
     final unsentLen = _off > unsentOff ? _off - unsentOff : 0;
 
     _finOff = unsentOff;
+    // A reset stream ends without a FIN (RESET_STREAM carries the size).
+    _finSent = _finAcked = true;
     _data.clear();
     _off = unsentOff;
     ack(0, _off);
@@ -252,7 +263,9 @@ class SendBuf {
   /// Re-expose previously emitted (but not yet acked) bytes in the
   /// stream range `[off, off+len)` so that the next call to `emit`
   /// transmits them again. No-op if the range is fully acked or empty.
-  void retransmit(int off, int len) {
+  void retransmit(int off, int len, {bool fin = false}) {
+    // A lost FIN goes again, alone if its data was acknowledged.
+    if (fin && !_finAcked) _finSent = false;
     final maxOff = off + len;
     final ackOffNow = ackOff();
     if (_data.isEmpty) return;

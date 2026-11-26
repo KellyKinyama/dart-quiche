@@ -1201,7 +1201,7 @@ class Connection {
         cc.cryptoStream.send.retransmit(lost.data.offset, lost.data.len);
       } else if (lost is StreamFrame) {
         final s = _streams[lost.streamId];
-        if (s != null) s.send.retransmit(lost.data.offset, lost.data.len);
+        if (s != null) s.send.retransmit(lost.data.offset, lost.data.len, fin: lost.data.fin);
       }
     }
 
@@ -1387,8 +1387,13 @@ class Connection {
           final previouslySent = _sentStreamHighOffsets[id] ?? 0;
           final allowedEnd = previouslySent + (connCredit > 0 ? connCredit : 0);
           final allowed = allowedEnd - off;
-          if (allowed <= 0) continue;
-          if (allowed < remaining) remaining = allowed;
+          if (allowed <= 0) {
+            // A FIN with no data uses no credit (RFC 9000 §4.1).
+            if (!s.send.finToSend()) continue;
+            remaining = 0;
+          } else if (allowed < remaining) {
+            remaining = allowed;
+          }
         }
         final scratch = Uint8List(remaining < 4096 ? remaining : 4096);
         final (n, fin) = s.send.emit(scratch);
@@ -2694,7 +2699,7 @@ class Connection {
       } else if (f is StreamFrame) {
         final s = _streams[f.streamId];
         if (s != null) {
-          s.send.ackAndDrop(f.data.offset, f.data.len);
+          s.send.ackAndDrop(f.data.offset, f.data.len, fin: f.data.fin);
         }
       }
     }

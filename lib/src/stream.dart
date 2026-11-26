@@ -99,7 +99,7 @@ class Stream {
 
   bool isFlushable() {
     final front = send.offFront();
-    return !send.isEmpty && front < send.offBack && front < send.maxOff;
+    return (!send.isEmpty && front < send.offBack && front < send.maxOff) || send.finToSend();
   }
 
   bool isComplete() {

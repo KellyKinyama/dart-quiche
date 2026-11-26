@@ -98,7 +98,7 @@ void main() {
       final s = _mkStream(maxTxData: 1024);
       s.send.write(_b('abc'), true);
       s.send.emit(Uint8List(8));
-      s.send.ack(0, 3);
+      s.send.ack(0, 3, fin: true);
       // Send side complete, but recv side hasn't seen fin yet.
       expect(s.send.isComplete(), isTrue);
       expect(s.isComplete(), isFalse);
