@@ -167,6 +167,7 @@ class Connection {
   /// SCID must be ignored, not adopt.
   bool _serverScidLocked = false;
   Uint8List? _peerFirstInitialScid;
+  bool _serverHandshakeComplete = false;
 
   /// FIFO of RESET_STREAM / STOP_SENDING frames the application has
   /// queued via [streamReset] / [streamStopSending] but that have not
@@ -677,6 +678,9 @@ class Connection {
     discardEpoch(Epoch.initial);
     _handshakeDiscardPending = true;
     _maybeDiscardHandshake();
+    _serverHandshakeComplete = true;
+    // 1-RTT packets held back until now (RFC 9001 §5.7).
+    processBufferedPackets();
   }
 
   void _maybeDiscardHandshake() {
@@ -729,6 +733,16 @@ class Connection {
 
     final epoch = _epochFor(hdr.ty);
     if (_discardedEpochs.contains(epoch)) throw QuicError.done;
+    // RFC 9001 §5.7: a server MUST NOT process 1-RTT packets before the
+    // handshake completes (the client Finished is verified): until then
+    // it has no proof the client saw the same handshake. They usually
+    // arrive coalesced with that Finished, so hold them (bounded) and
+    // replay them in confirmHandshake() rather than drop them.
+    if (isServer && !isLong && _peerFirstInitialScid != null && !_serverHandshakeComplete) {
+      final held = _undecryptable[Epoch.application]!;
+      if (held.length < _undecryptableMaxPerEpoch) held.add(Uint8List.fromList(buf));
+      throw QuicError.done;
+    }
     final cc = spaces.crypto(epoch);
     final open = cc.cryptoOpen;
     if (open == null) {
