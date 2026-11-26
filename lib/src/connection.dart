@@ -961,12 +961,13 @@ class Connection {
         _checkPeerStreamFrame(frame.streamId, peerSends: false);
         final s = _streams[frame.streamId];
         if (s != null && !s.send.isShutdown) {
-          final finalSize = s.send.offBack;
           try {
             s.send.stop(frame.errorCode);
           } on QuicError {
             // Already errored: nothing more to do.
           }
+          // After stop(): the offset sent so far (RFC 9000 §4.5).
+          final finalSize = s.send.offBack;
           _pendingStreamCtrl.add(
             ResetStreamFrame(
               streamId: frame.streamId,
@@ -2084,12 +2085,15 @@ class Connection {
   void streamReset(int id, int errorCode) {
     final s = _streams[id];
     if (s == null || s.send.isShutdown) return;
-    final finalSize = s.send.offBack;
     try {
       s.send.shutdown();
     } on QuicError {
       return;
     }
+    // The final size is what was sent (and charged to connection credit),
+    // not what the application wrote: unsent bytes are dropped by the
+    // reset, and counting them could exceed MAX_DATA (RFC 9000 §4.5).
+    final finalSize = s.send.offBack;
     _pendingStreamCtrl.add(
       ResetStreamFrame(
         streamId: id,

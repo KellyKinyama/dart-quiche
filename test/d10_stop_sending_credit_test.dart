@@ -4,9 +4,11 @@
 
 import 'dart:typed_data';
 
+import 'package:dart_quiche/dart_quiche.dart';
 import 'package:test/test.dart';
 
 import '_handshake_helper.dart';
+import '_packet_test_helpers.dart';
 
 void main() {
   test('bytes dropped by STOP_SENDING give their connection credit back', () {
@@ -34,4 +36,34 @@ void main() {
     server.streamStopSending(0, 0x10c);
     expect(server.receiveConsumedForTest, 1000);
   });
+
+  for (final viaStopSending in [false, true]) {
+    test('RESET_STREAM carries the offset sent, not the bytes written (stopSending=$viaStopSending)', () {
+      final (:client, :server) = handshakePair();
+      client.streamSend(0, Uint8List(200 * 1000));
+      final first = client.send(Epoch.application)!;
+      final sent = client.sentTotalForTest;
+      expect(sent, lessThan(200 * 1000));
+      server.recv(first);
+      if (viaStopSending) {
+        server.streamStopSending(0, 0x10c);
+        pump(server, client); // the client answers STOP_SENDING with a reset
+      } else {
+        client.streamReset(0, 0x10c);
+      }
+      final resets = <ResetStreamFrame>[];
+      for (var p = client.send(Epoch.application); p != null; p = client.send(Epoch.application)) {
+        final d = decryptShortHeaderPacket(
+            wire: p, dcidLen: server.localCid.length, open: server.spaces.crypto(Epoch.application).cryptoOpen!);
+        final cursor = Octets.withSlice(d.payload);
+        while (cursor.cap > 0) {
+          final f = Frame.fromBytes(cursor, PacketType.short);
+          if (f is ResetStreamFrame) resets.add(f);
+        }
+      }
+      expect(resets, hasLength(1));
+      expect(resets.single.finalSize, client.sentTotalForTest);
+      expect(client.sentTotalForTest, sent, reason: 'nothing more was sent after the reset');
+    });
+  }
 }
