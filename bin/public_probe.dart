@@ -114,7 +114,7 @@ Future<int> main(List<String> args) async {
       if (!firstFlightSent) {
         // RFC 9000 §14.1 — client Initials MUST be padded to ≥1200
         // bytes for amplification-attack mitigation.
-        final padded = Uint8List(1200);
+        final padded = Uint8List(pkt.length < 1200 ? 1200 : pkt.length);
         padded.setRange(0, pkt.length, pkt);
         wire = padded;
         firstFlightSent = true;

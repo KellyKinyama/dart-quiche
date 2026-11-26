@@ -106,7 +106,7 @@ Future<void> main(List<String> args) async {
         // RFC 9000 §14.1: pad the very first client datagram (which
         // must contain the Initial) to at least 1200 bytes or the
         // server is allowed to drop it.
-        final padded = Uint8List(1200);
+        final padded = Uint8List(pkt.length < 1200 ? 1200 : pkt.length);
         padded.setRange(0, pkt.length, pkt);
         wire = padded;
         firstFlightSent = true;
