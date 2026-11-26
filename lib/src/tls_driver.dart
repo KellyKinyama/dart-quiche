@@ -317,6 +317,21 @@ class TlsServerDriver {
       }
     }
 
+    // RFC 9001 §6: KeyUpdate is forbidden in QUIC, and a client sends no
+    // other post-handshake message, so any 1-RTT CRYPTO data is an
+    // unexpected_message connection error.
+    if (_completedHandshake && !_failed) {
+      final recv = conn.spaces.crypto(Epoch.application).cryptoStream.recv;
+      if (recv.ready()) {
+        _failed = true;
+        conn.close(
+          errorCode: 0x0100 + 10, // CRYPTO_ERROR(unexpected_message)
+          reason: Uint8List.fromList('post-handshake TLS message from client'.codeUnits),
+        );
+        return true;
+      }
+    }
+
     return advanced;
   }
 
@@ -468,6 +483,7 @@ class TlsClientDriver {
   final BytesBuilder _initialAccum = BytesBuilder(copy: false);
   final BytesBuilder _handshakeAccum = BytesBuilder(copy: false);
   final BytesBuilder _applicationAccum = BytesBuilder(copy: false);
+  bool _postHandshakeFailed = false;
 
   /// Optional resumption bundle. When provided, [start] stages a
   /// ClientHello that carries the corresponding `pre_shared_key`
@@ -800,11 +816,10 @@ class TlsClientDriver {
       }
     }
 
-    // Post-handshake: drain any application-epoch CRYPTO stream bytes
-    // (currently only TLS 1.3 NewSessionTicket = 0x04 is recognised).
-    // Unknown handshake types are skipped, not errored, so a future
-    // KeyUpdate (0x18) or post-handshake auth wouldn't break us.
-    if (_completedHandshake) {
+    // Post-handshake: drain any application-epoch CRYPTO stream bytes.
+    // RFC 9001 §6: a server may send only NewSessionTicket (0x04); a
+    // KeyUpdate (0x18) or anything else is an unexpected_message error.
+    if (_completedHandshake && !_postHandshakeFailed) {
       _drainRecvInto(Epoch.application, _applicationAccum);
       if (_applicationAccum.isNotEmpty) {
         final buf = _applicationAccum.toBytes();
@@ -816,6 +831,15 @@ class TlsClientDriver {
               buf[off + 3];
           if (off + 4 + len > buf.length) break;
           final bodyEnd = off + 4 + len;
+          if (type != 0x04) {
+            _postHandshakeFailed = true;
+            conn.close(
+              errorCode: 0x0100 + 10, // CRYPTO_ERROR(unexpected_message)
+              reason: Uint8List.fromList('unexpected post-handshake TLS message $type'.codeUnits),
+            );
+            _applicationAccum.clear();
+            return true;
+          }
           if (type == 0x04) {
             try {
               _receivedTickets.add(SessionTicket.parse(
