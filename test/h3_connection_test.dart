@@ -216,6 +216,7 @@ void main() {
     _drain(h3c);
     _drain(h3s);
 
+    h3c.sendMaxPushId(7); // a push ID the client never allowed is H3_ID_ERROR
     h3c.sendCancelPush(7);
     H3Connection.pump(h.client, h.server);
     final ev = _drain(h3s).whereType<H3CancelPushEvent>().toList();

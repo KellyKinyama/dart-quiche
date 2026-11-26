@@ -254,6 +254,7 @@ const int _h3ClosedCriticalStream = 0x104;
 const int _h3FrameUnexpected = 0x105;
 const int _h3FrameError = 0x106;
 const int _h3ExcessiveLoad = 0x107;
+const int _h3IdError = 0x108;
 const int _h3SettingsError = 0x109;
 const int _h3MissingSettings = 0x10a;
 const int _h3RequestRejected = 0x10b;
@@ -745,7 +746,12 @@ class H3Connection {
     final buf = Uint8List(32);
     final n = frame.toBytes(Octets.withSlice(buf));
     conn.streamSend(_localCtrlId, Uint8List.sublistView(buf, 0, n));
+    _localMaxPushId = pushId;
   }
+
+  int? _localMaxPushId;
+  int? _peerMaxPushId;
+  int? _peerGoAwayId;
 
   /// Send a CANCEL_PUSH frame on our control stream cancelling a
   /// server-initiated push (RFC 9114 §7.2.3).
@@ -1194,10 +1200,30 @@ class H3Connection {
             if ((f.connectProtocolEnabled ?? 0) == 1) _peerEnableConnectProtocol = true;
             _events.add(H3SettingsEvent(f));
           } else if (f is H3GoAwayFrame) {
+            // RFC 9114 §5.2: a server's GOAWAY names a client bidi stream;
+            // a later GOAWAY must not raise the ID.
+            final previous = _peerGoAwayId;
+            if ((!isServer && f.id % 4 != 0) || (previous != null && f.id > previous)) {
+              _connectionError(H3Error.idError, _h3IdError);
+            }
+            _peerGoAwayId = f.id;
             _events.add(H3GoAwayEvent(f.id));
           } else if (f is H3MaxPushIdFrame) {
+            // §7.2.7: a client never lowers MAX_PUSH_ID (a server sending
+            // one is rejected above).
+            final previous = _peerMaxPushId;
+            if (previous != null && f.pushId < previous) {
+              _connectionError(H3Error.idError, _h3IdError);
+            }
+            _peerMaxPushId = f.pushId;
             _events.add(H3MaxPushIdEvent(f.pushId));
           } else if (f is H3CancelPushFrame) {
+            // §7.2.3: a push ID beyond what the client allowed was never
+            // promised.
+            final limit = isServer ? _peerMaxPushId : _localMaxPushId;
+            if (limit == null || f.pushId > limit) {
+              _connectionError(H3Error.idError, _h3IdError);
+            }
             _events.add(H3CancelPushEvent(f.pushId));
           } else if (f is H3PriorityUpdateRequestFrame) {
             _events.add(H3PriorityUpdateEvent(f.prioritizedElementId, f.priorityFieldValue, forPush: false));

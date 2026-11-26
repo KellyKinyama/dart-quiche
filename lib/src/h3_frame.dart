@@ -62,7 +62,7 @@ sealed class H3Frame {
         return H3HeadersFrame(b.getBytes(payloadLength).toBytes());
 
       case cancelPushFrameTypeId:
-        return H3CancelPushFrame(b.getVarint());
+        return H3CancelPushFrame(_onlyVarint(b, payloadLength));
 
       case settingsFrameTypeId:
         return _parseSettings(b, payloadLength);
@@ -71,10 +71,10 @@ sealed class H3Frame {
         return _parsePushPromise(payloadLength, b);
 
       case goawayFrameTypeId:
-        return H3GoAwayFrame(b.getVarint());
+        return H3GoAwayFrame(_onlyVarint(b, payloadLength));
 
       case maxPushFrameTypeId:
-        return H3MaxPushIdFrame(b.getVarint());
+        return H3MaxPushIdFrame(_onlyVarint(b, payloadLength));
 
       case priorityUpdateFrameRequestTypeId:
       case priorityUpdateFramePushTypeId:
@@ -84,6 +84,14 @@ sealed class H3Frame {
         return H3UnknownFrame(frameType, b.getBytes(payloadLength).toBytes());
     }
   }
+}
+
+/// The single varint a CANCEL_PUSH, GOAWAY or MAX_PUSH_ID payload holds;
+/// any other length is H3_FRAME_ERROR (RFC 9114 §7.1).
+int _onlyVarint(Octets b, int payloadLength) {
+  final v = b.getVarint();
+  if (b.off != payloadLength) throw H3Error.frameError;
+  return v;
 }
 
 final class H3DataFrame extends H3Frame {
