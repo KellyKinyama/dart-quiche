@@ -307,12 +307,12 @@ class TransportParams {
       b.putVarint(tp.initialMaxStreamsUni);
     }
 
-    if (tp.ackDelayExponent != 0) {
+    if (tp.ackDelayExponent != 3) { // omitted only when it is the default
       _encodeParam(b, 0x0a, varintLen(tp.ackDelayExponent));
       b.putVarint(tp.ackDelayExponent);
     }
 
-    if (tp.maxAckDelay != 0) {
+    if (tp.maxAckDelay != 25) { // omitted only when it is the default
       _encodeParam(b, 0x0b, varintLen(tp.maxAckDelay));
       b.putVarint(tp.maxAckDelay);
     }

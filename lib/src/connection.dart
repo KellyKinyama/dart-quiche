@@ -216,6 +216,9 @@ class Connection {
   int _peerUniOpened = 0;
   bool _peerStreamLimitsReceived = false;
 
+  /// The peer's ack_delay_exponent (RFC 9000 §18.2; 3 until known).
+  int _peerAckDelayExponent = 3;
+
   /// Peer-initiated streams of each type that have closed and been
   /// collected: each one frees a slot, so the peer may have at most
   /// [_initialLocalMaxStreams] streams of a type open at once (RFC 9000
@@ -2321,6 +2324,9 @@ class Connection {
   /// hook; not part of the public protocol surface.
   int get sentTotalForTest => _sentTotal;
 
+  /// The ACK delay (µs) passed to recovery for the last ACK frame (tests).
+  int? lastAckDelayUsForTest;
+
   /// The bidirectional stream limit the peer has granted us (tests).
   int get peerMaxStreamsBidiForTest => _peerMaxStreamsBidi;
 
@@ -2460,6 +2466,10 @@ class Connection {
     _peerInitialMaxStreamDataBidiRemote = tp.initialMaxStreamDataBidiRemote;
     _peerInitialMaxStreamDataUni = tp.initialMaxStreamDataUni;
     _peerMaxIdleTimeout = tp.maxIdleTimeout;
+    // ACK Delay scaling and the peer's promised ACK delay (RFC 9000 §18.2;
+    // RFC 9002 §5.3 caps RTT adjustment, §6.2.1 adds it to the PTO).
+    _peerAckDelayExponent = tp.ackDelayExponent;
+    recovery.updateMaxAckDelay(Duration(milliseconds: tp.maxAckDelay));
     _peerActiveConnIdLimit = tp.activeConnIdLimit;
     _peerMaxDatagramFrameSize = tp.maxDatagramFrameSize;
     // RFC 9000 §18.2 — the server's stateless_reset_token TP binds a
@@ -2747,7 +2757,11 @@ class Connection {
     }
     recovery.onAckReceived(
       peerSentAckRanges: ack.ranges,
-      ackDelayUs: ack.ackDelay,
+      // RFC 9000 §19.3: ACK Delay is in units of 2^ack_delay_exponent µs;
+      // RFC 9002 §5.3: it is ignored in Initial and Handshake ACKs.
+      ackDelayUs: lastAckDelayUsForTest = epoch == Epoch.application
+          ? min(ack.ackDelay, 1 << 40) << _peerAckDelayExponent
+          : 0,
       epoch: epoch,
       handshakeStatus: _handshakeStatus(),
       now: DateTime.now(),
