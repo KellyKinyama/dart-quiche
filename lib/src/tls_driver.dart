@@ -176,10 +176,9 @@ class TlsServerDriver {
           final transcriptAfterSh = HandshakeSecrets.transcriptHash(
             Uint8List.fromList([...tls.peerClientHelloBytes!, ...sh.bytes]),
           );
-          // Application secrets use a transcript that includes the
-          // server Finished; we don't have that yet, so seed with the
-          // SH transcript as a placeholder — they will be re-derived
-          // once Finished is built.
+          // Handshake secrets only: application secrets need the
+          // transcript through the server Finished (RFC 8446 §7.1) and are
+          // derived and installed once the flight is built below (D8).
           final s = HandshakeSecrets.derive(
             sharedSecret: shared,
             transcriptHashAfterServerHello: transcriptAfterSh,
@@ -187,9 +186,8 @@ class TlsServerDriver {
           );
           secrets = s;
           conn.spaces.installHandshakeKeys(s, isServer: true);
-          conn.spaces.installApplicationKeys(s, isServer: true);
-          // RFC 9001 §5.7: replay any Handshake / 1-RTT packets that
-          // arrived before we had keys.
+          // RFC 9001 §5.7: replay any Handshake packets that arrived
+          // before we had keys.
           conn.processBufferedPackets();
 
           // RFC 9000 §7.4: ingest the peer's quic_transport_parameters
@@ -241,8 +239,8 @@ class TlsServerDriver {
         ...serverFinished,
       ]);
       // RFC 8446 §7.1: c_ap_traffic / s_ap_traffic use a transcript
-      // hash that INCLUDES server Finished. Re-derive and re-install
-      // application keys with the correct transcript.
+      // hash that INCLUDES server Finished; install application keys
+      // derived from it.
       final transcriptAfterServerFinished = HandshakeSecrets.transcriptHash(
         Uint8List.fromList([
           ...tls.peerClientHelloBytes!,
@@ -650,10 +648,11 @@ class TlsClientDriver {
             alg: negotiatedAlg,
           );
           secrets = s;
+          // Handshake keys only: 1-RTT keys are derived from the
+          // transcript through the server Finished, once it arrives (D8).
           conn.spaces.installHandshakeKeys(s, isServer: false);
-          conn.spaces.installApplicationKeys(s, isServer: false);
-          // RFC 9001 §5.7: replay any Handshake / 1-RTT packets that
-          // were stashed because they outran our key install.
+          // RFC 9001 §5.7: replay any Handshake packets that were
+          // stashed because they outran our key install.
           conn.processBufferedPackets();
 
           _shBytes = shBytes;
@@ -757,10 +756,8 @@ class TlsClientDriver {
             Uint8List.fromList([..._chBytes!, ..._shBytes!, ...flightBytes]),
             alg: _negotiatedAlg!,
           );
-          // RFC 8446 §7.1: re-derive app secrets with the transcript
-          // hash that INCLUDES server Finished, then re-install 1-RTT
-          // keys. (The post-SH placeholder install used a wrong
-          // transcript and would yield mismatched keys / HP mask.)
+          // RFC 8446 §7.1: derive app secrets with the transcript hash
+          // that INCLUDES server Finished, then install 1-RTT keys.
           final transcriptAfterShOnly = HandshakeSecrets.transcriptHash(
             Uint8List.fromList([..._chBytes!, ..._shBytes!]),
             alg: _negotiatedAlg!,

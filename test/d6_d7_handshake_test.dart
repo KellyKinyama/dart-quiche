@@ -125,4 +125,24 @@ void main() {
           reason: 'no ServerHello was staged');
     });
   });
+
+  // D8: 1-RTT keys were installed from the ServerHello transcript, before
+  // the server Finished they must be derived from (RFC 8446 §7.1).
+  test('D8: a client has no 1-RTT keys until it has the server Finished', () {
+    final e = _endpoints();
+    e.cd.start();
+    final rx = e.server.recv(e.client.send(Epoch.initial)!);
+    e.server.peerCid = rx.sourceCid!.bytes;
+    e.sd.poll();
+    e.client.recv(e.server.send(Epoch.initial)!); // ServerHello only
+    e.cd.poll();
+    expect(e.cd.keysInstalled, isTrue, reason: 'Handshake keys from the ServerHello');
+    final app = e.client.spaces.crypto(Epoch.application);
+    expect(app.cryptoSeal, isNull);
+    expect(app.cryptoOpen, isNull);
+    e.client.recv(e.server.send(Epoch.handshake)!); // through the server Finished
+    e.cd.poll();
+    expect(app.cryptoSeal, isNotNull);
+    expect(app.cryptoOpen, isNotNull);
+  });
 }
