@@ -878,6 +878,10 @@ class Connection {
         }
         stream.recv.write(frame.data);
         _receivedTotal += growth;
+        // Bytes for a stream we stopped reading are discarded on arrival:
+        // return their connection credit at once, or each cancelled
+        // upload would lower MAX_DATA for good (RFC 9000 §4.1, §3.5).
+        if (stream.recv.isDraining && growth > 0) _localFc.addConsumed(growth);
       } else if (frame is AckFrame) {
         _onAckFrame(epoch, frame);
       } else if (frame is HandshakeDoneFrame) {
@@ -2036,7 +2040,8 @@ class Connection {
   void streamStopSending(int id, int errorCode) {
     final s = _getOrCreateStream(id);
     try {
-      s.recv.shutdown();
+      // Unread bytes are dropped; their credit goes back to the connection.
+      _localFc.addConsumed(s.recv.shutdown());
     } on QuicError {
       // Already shut down.
     }
@@ -2246,6 +2251,9 @@ class Connection {
   /// Total stream-payload bytes ever emitted toward the peer. Test
   /// hook; not part of the public protocol surface.
   int get sentTotalForTest => _sentTotal;
+
+  /// Connection-level receive credit consumed so far (tests).
+  int get receiveConsumedForTest => _localFc.consumed;
 
   /// Peer's `initial_max_stream_data_bidi_local`: send credit for
   /// every bidi stream the peer has opened (RFC 9000 §18.2).
