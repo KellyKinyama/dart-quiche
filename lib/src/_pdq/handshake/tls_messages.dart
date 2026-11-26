@@ -1,5 +1,4 @@
 import 'dart:typed_data';
-import 'package:hex/hex.dart';
 // import 'package:lemon_tls/quic/quic_learn/client/quic_session.dart';
 
 import '../buffer.dart';
@@ -27,7 +26,6 @@ List<TlsHandshakeMessage> parseTlsMessages(
     final msgType = buffer.pullUint8();
     final length = buffer.pullUint24();
 
-    print("handshake length: $length");
 
     final body = buffer.pullBytes(length);
     final bodyBuf = QuicBuffer(data: body);
@@ -35,12 +33,10 @@ List<TlsHandshakeMessage> parseTlsMessages(
     switch (msgType) {
       case 0x01: // ClientHello
         final ch = parseClientHelloBody(bodyBuf);
-        print("Serialized: ${HEX.encode(ch.build_tls_client_hello())}");
         messages.add(ch);
         break;
 
       case 0x02: // ServerHello
-        print("✅ ServerHello received (${length} bytes)");
         final sh = ServerHello.parse(bodyBuf);
         // if (quicSession != null) {
         //   quicSession.encryptionLevel = EncryptionLevel.handshake;
@@ -50,26 +46,21 @@ List<TlsHandshakeMessage> parseTlsMessages(
         break;
 
       case 0x08: // Encrypted Extensions
-        print("✅ EncryptedExtensions received (${length} bytes)");
         final ee = EncryptedExtensions.parse(bodyBuf);
-        print("ee: $ee");
         messages.add(ee);
         break;
 
       case 0x0B: // Certificate
-        print("✅ Certificate received (${length} bytes)");
         final cert = CertificateMessage.parse(bodyBuf);
         messages.add(cert);
         break;
 
       case 0x0F: // CertificateVerify
-        print("✅ CertificateVerify received (${length} bytes)");
         final cv = CertificateVerify.parse(bodyBuf);
         messages.add(cv);
         break;
 
       case 0x14: // Finished
-        print("✅ Finished received (${length} bytes)");
         final fin = FinishedMessage.parse(bodyBuf);
         messages.add(fin);
 
@@ -81,7 +72,6 @@ List<TlsHandshakeMessage> parseTlsMessages(
         break;
 
       default:
-        print("⚠️ Unknown handshake message: type=$msgType len=$length");
         messages.add(
           UnknownHandshakeMessage(msgType, bodyBuf.pullBytes(bodyBuf.length)),
         );

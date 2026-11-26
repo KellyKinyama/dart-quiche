@@ -12,9 +12,7 @@ import 'package:crypto/crypto.dart' as crypto;
 
 import '../cipher/ecdsa.dart';
 import '../cipher/cert_utils.dart';
-import '../cipher/fingerprint.dart';
 import '../cipher/hash.dart';
-import 'server_hello.dart';
 import '../../transport_params.dart'
   show defaultInitialMaxData, defaultInitialMaxStreamData;
 // import '../hash.dart';
@@ -300,7 +298,6 @@ Uint8List buildEncryptedExtensions(List<BuiltExtension> extensions) {
 
 Uint8List buildCertificate(List<CertificateEntry> certificates) {
   final certList = BytesBuilder();
-  print("Certificates: $certificates");
 
   for (final c in certificates) {
     certList.add([
@@ -523,8 +520,8 @@ Uint8List buildServerCertificateVerify({
 // =============================================================
 
 ServerHandshakeArtifacts buildServerHandshakeArtifacts({
-  required Uint8List serverRandom,
-  required Uint8List serverPublicKey,
+  /// The ServerHello sent to the client (it is in the transcript).
+  required Uint8List serverHello,
   required EcdsaCert serverCert,
 
   /// Prefix up to and including ServerHello:
@@ -538,14 +535,6 @@ ServerHandshakeArtifacts buildServerHandshakeArtifacts({
   // For quic-go example client
   String alpnProtocol = alpnQuicEchoExample,
 }) {
-  final sh = buildServerHello(
-    serverRandom: serverRandom,
-    publicKey: serverPublicKey,
-    sessionId: Uint8List(0),
-    cipherSuite: tlsAes128GcmSha256,
-    group: x25519Group,
-  );
-
   final ee = buildEncryptedExtensions([
     BuiltExtension(type: 0x0010, data: buildAlpnExt(alpnProtocol)),
     BuiltExtension(
@@ -567,13 +556,6 @@ ServerHandshakeArtifacts buildServerHandshakeArtifacts({
   final originalHash = createHash(serverCert.cert);
   final extractedHash = createHash(extractedCertDer);
 
-  print('Original cert hash : ${fingerprint(originalHash)}');
-
-  print(
-    'Server certificate DER SHA256: '
-    '${fingerprint(serverCert.cert)}',
-  );
-
   if (!_bytesEqual(originalHash, extractedHash)) {
     throw StateError(
       'Certificate DER changed while building TLS Certificate message',
@@ -592,7 +574,7 @@ ServerHandshakeArtifacts buildServerHandshakeArtifacts({
   );
 
   return ServerHandshakeArtifacts(
-    serverHello: sh,
+    serverHello: serverHello,
     encryptedExtensions: ee,
     certificate: cert,
     certificateVerify: cv,

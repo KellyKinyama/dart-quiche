@@ -302,7 +302,6 @@ dynamic build_ack_info_from_ranges2(flatRanges, ecnStats, ackDelay) {
     // בדיקה אם הבלוק הבא יגלוש מתחת ל־0
     var nextEnd = runningEnd - (gap + 1 + length);
     if (nextEnd < 0) {
-      print("Skipped range due to underflow risk: ${ranges[i]}");
       continue; // לא מוסיפים את הטווח הזה
     }
 

@@ -8,7 +8,6 @@ String fingerprint(Uint8List certDer) {
 
   // Convert to uppercase hexadecimal representation
   String fingerprintHex = fingerprint.toString().toUpperCase();
-  print("Fingerprint: $fingerprintHex");
   // Format the digest as a colon-separated string
   String fingerprintOut = fingerprintHex;
   fingerprintOut = fingerprintOut

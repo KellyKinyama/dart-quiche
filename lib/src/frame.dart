@@ -215,17 +215,22 @@ sealed class Frame {
   int wireLen();
 }
 
+/// RFC 9000 §12.4, Table 3: which frame types each packet type may carry.
 bool _isAllowedInPacket(Frame f, PacketType pkt) {
+  // Retry and Version Negotiation packets carry no frames.
+  if (pkt == PacketType.retry || pkt == PacketType.versionNegotiation) {
+    return false;
+  }
   if (f is PaddingFrame || f is PingFrame) return true;
 
   if (pkt == PacketType.zeroRTT) {
+    // CONNECTION_CLOSE (0x1c) is allowed in every packet number space.
     if (f is AckFrame ||
         f is CryptoFrame ||
         f is HandshakeDoneFrame ||
         f is NewTokenFrame ||
         f is PathResponseFrame ||
-        f is RetireConnectionIdFrame ||
-        f is ConnectionCloseFrame) {
+        f is RetireConnectionIdFrame) {
       return false;
     }
     return true;

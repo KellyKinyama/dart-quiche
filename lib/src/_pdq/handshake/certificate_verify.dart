@@ -165,17 +165,13 @@ void verifyServerCertificateAndSignature({
   // ------------------------------
   final certHash = createHash(certDer);
 
-  print('🔐 [CERT] Extracted DER SHA256 = ${HEX.encode(certHash)}');
-  print('📌 [PIN ] Pinned cert SHA256  = ${HEX.encode(pinnedCertSha256)}');
 
   // ------------------------------
   // Pin comparison
   // ------------------------------
   if (!constantTimeEquals(certHash, pinnedCertSha256)) {
-    print('❌ [PIN ] MISMATCH');
     throw StateError('❌ Certificate pinning failed');
   } else {
-    print('✅ [PIN ] Match');
   }
 
   // ------------------------------
@@ -195,8 +191,6 @@ void verifyServerCertificateAndSignature({
 
   final signature = certificateVerifyHandshake.sublist(8, 8 + sigLen);
 
-  print('✍️  [CV ] Signature len = $sigLen');
-  print('✍️  [CV ] Signature DER = ${HEX.encode(signature)}');
 
   // ------------------------------
   // Transcript hash
@@ -210,7 +204,6 @@ void verifyServerCertificateAndSignature({
     ]),
   );
 
-  print('📜 [CV ] Transcript hash = ${HEX.encode(transcriptHash)}');
 
   // ------------------------------
   // TLS 1.3 signing input
@@ -221,14 +214,11 @@ void verifyServerCertificateAndSignature({
   );
 
   final inputHash = sha256.convert(input).bytes;
-  print('📜 [CV ] Signing input SHA256 = ${HEX.encode(inputHash)}');
 
   // ------------------------------
   // Extract public key
   // ------------------------------
   final publicKey = extractEcdsaPublicKeyFromCertificateDer(certDer);
-  print('🔑 [CERT] Server public key = ${HEX.encode(publicKey)}');
-  print('🔑 [CERT] Public key hash   = ${HEX.encode(createHash(publicKey))}');
 
   // ------------------------------
   // Verify ECDSA signature
@@ -236,11 +226,9 @@ void verifyServerCertificateAndSignature({
   final ok = ecdsaVerify(publicKey, inputHash, signature);
 
   if (!ok) {
-    print('❌ [CV ] Signature verification FAILED');
     throw StateError('❌ CertificateVerify signature invalid');
   }
 
-  print('✅ Server certificate verified');
 }
 
 bool constantTimeEquals(Uint8List a, Uint8List b) {
