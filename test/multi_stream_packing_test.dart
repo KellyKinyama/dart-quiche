@@ -58,6 +58,11 @@ import '_packet_test_helpers.dart';
   cd.poll();
   server.recv(client.send(Epoch.handshake)!);
   sd.poll();
+  // The client opens its request streams before the server uses them
+  // (RFC 9000 §19.8: the peer may not use an unopened local stream).
+  for (final id in [0, 4, 8]) {
+    client.streamSend(id, Uint8List(0));
+  }
   return (client: client, server: server);
 }
 
@@ -158,7 +163,7 @@ void main() {
           throwsArgumentError);
     }
     expect(server.streamIds, isNot(contains(0)));
-    expect(client.streamIds, isEmpty);
+    expect(client.streamIds.toSet(), {0, 4, 8}, reason: 'only the streams the helper opened');
   });
 
   test('server packs three flushable streams into one packet', () {

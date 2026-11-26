@@ -216,11 +216,18 @@ class Connection {
   int _peerUniOpened = 0;
   bool _peerStreamLimitsReceived = false;
 
+  /// Peer-initiated streams of each type that have closed and been
+  /// collected: each one frees a slot, so the peer may have at most
+  /// [_initialLocalMaxStreams] streams of a type open at once (RFC 9000
+  /// §4.6), however many it opens over the connection's life.
+  int _peerBidiClosed = 0;
+  int _peerUniClosed = 0;
+
   /// Initial per-type stream grant (kept in lock-step with the handshake
-  /// transport parameters) and the headroom/step used to replenish it.
+  /// transport parameters), and how many freed slots are batched into one
+  /// MAX_STREAMS frame.
   static const int _initialLocalMaxStreams = 128;
-  static const int _streamCreditLowWater = 32;
-  static const int _streamCreditStep = 128;
+  static const int _streamCreditBatch = 32;
 
   /// Per-stream send credit initialised from the peer's
   /// `initial_max_stream_data_*` transport parameters (RFC 9000 §18.2).
@@ -901,6 +908,7 @@ class Connection {
       if (frame is CryptoFrame) {
         cc.cryptoStream.recv.write(frame.data);
       } else if (frame is StreamFrame) {
+        _checkPeerStreamFrame(frame.streamId, peerSends: true);
         if (_isCollectedStream(frame.streamId)) continue;
         final stream = _getOrCreateStream(frame.streamId);
         final oldMax = stream.recv.maxOff;
@@ -933,6 +941,7 @@ class Connection {
       } else if (frame is ResetStreamFrame) {
         // RFC 9000 §3.2: incoming RESET_STREAM closes the receive
         // half abruptly with the peer-declared final size.
+        _checkPeerStreamFrame(frame.streamId, peerSends: true);
         if (_isCollectedStream(frame.streamId)) continue;
         final s = _getOrCreateStream(frame.streamId);
         if (frame.finalSize > s.recv.maxData()) throw QuicError.flowControl;
@@ -949,6 +958,7 @@ class Connection {
         // RFC 9000 §3.5: peer no longer wants our data. Stop the
         // send buffer and queue a matching RESET_STREAM back so the
         // peer learns our final size.
+        _checkPeerStreamFrame(frame.streamId, peerSends: false);
         final s = _streams[frame.streamId];
         if (s != null && !s.send.isShutdown) {
           final finalSize = s.send.offBack;
@@ -968,6 +978,7 @@ class Connection {
       } else if (frame is MaxStreamDataFrame) {
         // RFC 9000 §4.2: peer is granting more send credit for a
         // single stream.
+        _checkPeerStreamFrame(frame.streamId, peerSends: false);
         final s = _streams[frame.streamId];
         if (s != null) s.send.updateMaxData(frame.max);
       } else if (frame is MaxDataFrame) {
@@ -1054,6 +1065,7 @@ class Connection {
           _peerDataBlockedAt = frame.limit;
         }
       } else if (frame is StreamDataBlockedFrame) {
+        _checkPeerStreamFrame(frame.streamId, peerSends: true);
         final prev = _peerStreamDataBlockedAt[frame.streamId] ?? 0;
         if (frame.limit > prev) {
           _peerStreamDataBlockedAt[frame.streamId] = frame.limit;
@@ -1300,22 +1312,22 @@ class Connection {
           _localFc.updateMaxData(now);
         }
       }
-      // Stream-count credit (RFC 9000 §4.6) — raise the per-type limit
-      // and emit MAX_STREAMS before the peer runs out, so a long-lived
-      // connection can keep opening streams (one bidi stream per request).
-      if (_localMaxStreamsBidi - _peerBidiOpened < _streamCreditLowWater) {
-        final next = _peerBidiOpened + _streamCreditStep;
-        final frame = MaxStreamsBidiFrame(next);
+      // Stream-count credit (RFC 9000 §4.6): one slot back for every
+      // peer stream that closed, sent in batches, so the number of
+      // concurrently open peer streams stays bounded.
+      final bidiTarget = _initialLocalMaxStreams + _peerBidiClosed;
+      if (bidiTarget - _localMaxStreamsBidi >= _streamCreditBatch) {
+        final frame = MaxStreamsBidiFrame(bidiTarget);
         if (reserveFrame(frame)) {
-          _localMaxStreamsBidi = next;
+          _localMaxStreamsBidi = bidiTarget;
           fcFrames.add(frame);
         }
       }
-      if (_localMaxStreamsUni - _peerUniOpened < _streamCreditLowWater) {
-        final next = _peerUniOpened + _streamCreditStep;
-        final frame = MaxStreamsUniFrame(next);
+      final uniTarget = _initialLocalMaxStreams + _peerUniClosed;
+      if (uniTarget - _localMaxStreamsUni >= _streamCreditBatch) {
+        final frame = MaxStreamsUniFrame(uniTarget);
         if (reserveFrame(frame)) {
-          _localMaxStreamsUni = next;
+          _localMaxStreamsUni = uniTarget;
           fcFrames.add(frame);
         }
       }
@@ -1925,6 +1937,20 @@ class Connection {
     return (isLocal ? 0 : 2) | (bidi ? 0 : 1);
   }
 
+  /// RFC 9000 §19.4-§19.5, §19.8, §19.10, §19.13: a peer frame may not
+  /// name a locally initiated stream we have not opened, nor use a
+  /// unidirectional stream in the wrong direction: [peerSends] frames
+  /// (STREAM, RESET_STREAM, STREAM_DATA_BLOCKED) are about data the peer
+  /// sends, the others (STOP_SENDING, MAX_STREAM_DATA) about data we send.
+  void _checkPeerStreamFrame(int id, {required bool peerSends}) {
+    final isLocal = ((id & 0x1) == 0) == !isServer;
+    if (isLocal && !_streams.containsKey(id) && !_isCollectedStream(id)) {
+      throw QuicError.invalidStreamState(id);
+    }
+    final uni = (id & 0x2) != 0;
+    if (uni && isLocal == peerSends) throw QuicError.invalidStreamState(id);
+  }
+
   bool _isCollectedStream(int id) =>
       _collectedStreamSequences[_streamClass(id)]?.contains(id >> 2) ?? false;
 
@@ -2028,6 +2054,15 @@ class Connection {
       _streams.remove(id);
       _rememberCollectedStream(id);
       _sentStreamHighOffsets.remove(id);
+      // A closed peer stream frees a slot for another (RFC 9000 §4.6).
+      final peerInitiated = ((id & 0x1) == 0) == isServer;
+      if (peerInitiated) {
+        if ((id & 0x2) == 0) {
+          _peerBidiClosed += 1;
+        } else {
+          _peerUniClosed += 1;
+        }
+      }
     }
     return done.length;
   }
@@ -2281,6 +2316,9 @@ class Connection {
   /// Total stream-payload bytes ever emitted toward the peer. Test
   /// hook; not part of the public protocol surface.
   int get sentTotalForTest => _sentTotal;
+
+  /// The bidirectional stream limit the peer has granted us (tests).
+  int get peerMaxStreamsBidiForTest => _peerMaxStreamsBidi;
 
   /// Connection-level receive credit consumed so far (tests).
   int get receiveConsumedForTest => _localFc.consumed;

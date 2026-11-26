@@ -44,4 +44,70 @@ void main() {
     final frame = StreamFrame(streamId: 0, data: RangeBuf.from(Uint8List(5), 10, true));
     expect(_closeCodeFor(client, server, frame, QuicError.finalSize), 0x06);
   });
+
+  group('stream initiator rules close with STREAM_STATE_ERROR (RFC 9000 §19.8)', () {
+    // Stream 1 is server-initiated bidi, 3 server-initiated uni, 2
+    // client-initiated uni. The client sends; the server rejects.
+    for (final (name, frame) in <(String, Frame)>[
+      ('STREAM on a server stream the server never opened',
+          StreamFrame(streamId: 1, data: RangeBuf.from(Uint8List(1), 0, false))),
+      ('STREAM on a server-initiated unidirectional stream',
+          StreamFrame(streamId: 3, data: RangeBuf.from(Uint8List(1), 0, false))),
+      ('RESET_STREAM on a server stream the server never opened',
+          const ResetStreamFrame(streamId: 5, errorCode: 0, finalSize: 0)),
+      ('STOP_SENDING on the client\'s own unidirectional stream',
+          const StopSendingFrame(streamId: 2, errorCode: 0)),
+      ('MAX_STREAM_DATA on the client\'s own unidirectional stream',
+          const MaxStreamDataFrame(streamId: 2, max: 1000)),
+    ]) {
+      test(name, () {
+        final (:client, :server) = handshakePair();
+        if (frame is StopSendingFrame || frame is MaxStreamDataFrame) {
+          client.streamSend(2, Uint8List(1)); // the client's uni stream exists
+          pump(client, server);
+        }
+        final thrown = QuicError.invalidStreamState((frame as dynamic).streamId as int);
+        expect(_closeCodeFor(client, server, frame, thrown), 0x05);
+      });
+    }
+
+    test('frames on a stream the server opened are accepted', () {
+      final (:client, :server) = handshakePair();
+      server.streamSend(1, Uint8List(4));
+      pump(server, client);
+      client.streamSend(1, Uint8List(4), fin: true);
+      expect(() => pump(client, server), returnsNormally);
+    });
+  });
+
+  test('MAX_STREAMS gives back a slot per closed peer stream, not per stream opened', () {
+    final (:client, :server) = handshakePair();
+    // 128 concurrent streams are allowed: open them all without closing.
+    for (var i = 0; i < 128; i++) {
+      client.streamSend(4 * i, Uint8List(1));
+    }
+    pump(client, server);
+    pump(server, client);
+    final open = StreamFrame(streamId: 4 * 128, data: RangeBuf.from(Uint8List(1), 0, false));
+    expect(_closeCodeFor(client, server, open, QuicError.streamLimit), 0x04,
+        reason: 'opening streams does not raise the limit');
+  });
+
+  test('closed peer streams raise MAX_STREAMS', () {
+    final (:client, :server) = handshakePair();
+    // 40 request/response exchanges that complete on both sides.
+    for (var i = 0; i < 40; i++) {
+      client.streamSend(4 * i, Uint8List(1), fin: true);
+    }
+    pump(client, server);
+    for (var i = 0; i < 40; i++) {
+      server.streamRecv(4 * i, Uint8List(8));
+      server.streamSend(4 * i, Uint8List(1), fin: true);
+    }
+    for (var round = 0; round < 4; round++) {
+      pump(server, client);
+      pump(client, server);
+    }
+    expect(client.peerMaxStreamsBidiForTest, greaterThanOrEqualTo(128 + 32));
+  });
 }

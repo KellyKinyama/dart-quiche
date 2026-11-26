@@ -63,6 +63,11 @@ import 'package:test/test.dart';
   cd.poll();
   server.recv(client.send(Epoch.handshake)!);
   sd.poll();
+  // The client opens its request streams before the server uses them
+  // (RFC 9000 §19.8: the peer may not use an unopened local stream).
+  for (final id in [0, 4, 8]) {
+    client.streamSend(id, Uint8List(0));
+  }
   return (client: client, server: server);
 }
 
