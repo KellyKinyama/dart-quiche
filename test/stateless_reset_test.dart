@@ -155,6 +155,9 @@ void main() {
 
     h.client.applyPeerTransportParams(TransportParams(
       statelessResetToken: token,
+      // The connection IDs a real server echoes (RFC 9000 §7.3).
+      initialSourceConnectionId: ConnectionId(h.server.localCid),
+      originalDestinationConnectionId: ConnectionId(h.client.originalDestinationConnectionId!),
     ));
     expect(h.client.peerConnectionIds[0]!.resetToken, orderedEquals(token));
 

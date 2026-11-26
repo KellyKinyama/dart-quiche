@@ -166,6 +166,7 @@ class Connection {
   /// (RFC 9000 §7.2). Subsequent long-header packets with a different
   /// SCID must be ignored, not adopt.
   bool _serverScidLocked = false;
+  Uint8List? _peerFirstInitialScid;
 
   /// FIFO of RESET_STREAM / STOP_SENDING frames the application has
   /// queued via [streamReset] / [streamStopSending] but that have not
@@ -850,6 +851,12 @@ class Connection {
     // (Initial keys are derivable by anyone; Handshake keys are not.)
     if (isServer && !_addressValidated && epoch == Epoch.handshake) {
       _addressValidated = true;
+    }
+
+    // The Source Connection ID of the peer's first Initial, checked
+    // against its initial_source_connection_id (RFC 9000 §7.3).
+    if (hdr.ty == PacketType.initial && _peerFirstInitialScid == null) {
+      _peerFirstInitialScid = Uint8List.fromList(hdr.scid.bytes);
     }
 
     // RFC 9000 §7.2: a client MUST adopt the Source Connection ID of
@@ -2454,7 +2461,32 @@ class Connection {
   /// handshake (RFC 9000 §7.4). Currently seeds the initial stream
   /// limits; other peer-side TP fields will land here as the
   /// transport state machine is filled out.
+  /// RFC 9000 §7.3: the connection IDs in the handshake's transport
+  /// parameters must match those on the wire, which authenticates them.
+  /// Both sides check initial_source_connection_id against the Source
+  /// Connection ID of the peer's first Initial; a client also checks
+  /// original_destination_connection_id, and retry_source_connection_id
+  /// exactly when it accepted a Retry. Skipped when no Initial was
+  /// received (tests that set parameters without packets).
+  bool _peerCidParamsValid(TransportParams tp) {
+    final first = _peerFirstInitialScid;
+    if (first == null) return true;
+    bool same(ConnectionId? a, Uint8List b) => a != null && _bytesEqual(a.bytes, b);
+    if (!same(tp.initialSourceConnectionId, first)) return false;
+    if (isServer) return true;
+    final odcid = _originalDestConnectionId;
+    if (odcid != null && !same(tp.originalDestinationConnectionId, odcid)) return false;
+    final retry = _retrySourceConnectionId;
+    if (retry != null) return same(tp.retrySourceConnectionId, retry);
+    return tp.retrySourceConnectionId == null;
+  }
+
   void applyPeerTransportParams(TransportParams tp) {
+    if (!_peerCidParamsValid(tp)) {
+      // RFC 9000 §7.3: TRANSPORT_PARAMETER_ERROR; nothing is applied.
+      close(errorCode: 0x08);
+      return;
+    }
     setPeerInitialStreamLimits(
       bidi: tp.initialMaxStreamsBidi,
       uni: tp.initialMaxStreamsUni,
