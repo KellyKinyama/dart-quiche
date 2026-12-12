@@ -1386,8 +1386,9 @@ class Connection {
       }
     }
 
-    // Stage 2c: drain queued DATAGRAM frames (RFC 9221). Only valid
-    // on the application epoch.
+    // Stage 2c: drain queued DATAGRAM frames (RFC 9221), as many as fit
+    // the packet; the rest go in the next ones. Only valid on the
+    // application epoch.
     final dgramFrames = <DatagramFrame>[];
     if (epoch == Epoch.application && !congestionLimited) {
       while (_dgramSendQueue.isNotEmpty) {
