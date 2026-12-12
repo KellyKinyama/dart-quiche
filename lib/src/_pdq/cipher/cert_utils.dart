@@ -386,8 +386,9 @@ Uint8List issueEcCertificateDer({
 
   tbs.add(_buildName(subjectDn));
 
-  final spkiDer =
-      decodePemToDer(CryptoUtils.encodeEcPublicKeyToPem(subjectPublicKey));
+  final spkiDer = decodePemToDer(
+    CryptoUtils.encodeEcPublicKeyToPem(subjectPublicKey),
+  );
   tbs.add(ASN1Parser(spkiDer).nextObject());
 
   final extensions = ASN1Sequence();
@@ -740,17 +741,17 @@ final Random _pssSaltRng = Random.secure();
 /// the `rsa_pss_rsae_sha256` scheme TLS 1.3 uses for CertificateVerify. The
 /// PSS signer hashes [message] internally, so pass the unhashed input.
 Uint8List rsaPssSha256Sign(pc.RSAPrivateKey key, Uint8List message) {
-  final signer =
-      pc.PSSSigner(pc.RSAEngine(), pc.SHA256Digest(), pc.SHA256Digest());
+  final signer = pc.PSSSigner(
+    pc.RSAEngine(),
+    pc.SHA256Digest(),
+    pc.SHA256Digest(),
+  );
   final salt = Uint8List.fromList(
     List<int>.generate(32, (_) => _pssSaltRng.nextInt(256)),
   );
   signer.init(
     true,
-    pc.ParametersWithSalt(
-      pc.PrivateKeyParameter<pc.RSAPrivateKey>(key),
-      salt,
-    ),
+    pc.ParametersWithSalt(pc.PrivateKeyParameter<pc.RSAPrivateKey>(key), salt),
   );
   return signer.generateSignature(message).bytes;
 }

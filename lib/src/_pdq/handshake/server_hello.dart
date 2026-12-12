@@ -10,6 +10,7 @@ import '../constants.dart';
 import 'client_hello.dart';
 import 'tls_msg.dart';
 import 'keyshare.dart'; // for ParsedKeyShare
+import '../debug_log.dart';
 
 // import 'package:x25519/x25519.dart' as ecdhe;
 
@@ -424,7 +425,7 @@ void main() {
     group: keyShare.group,
   );
 
-  print("✅ Initial ServerHello length = ${current.length}");
+  pdqLog("✅ Initial ServerHello length = ${current.length}");
 
   const iterations = 10;
 
@@ -485,10 +486,10 @@ void main() {
       }
     }
 
-    print("✅ Iteration $i OK");
+    pdqLog("✅ Iteration $i OK");
 
     current = rebuilt;
   }
 
-  print("✅ ServerHello stable after $iterations parse ⇄ build cycles");
+  pdqLog("✅ ServerHello stable after $iterations parse ⇄ build cycles");
 }

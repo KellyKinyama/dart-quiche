@@ -7,6 +7,7 @@ import 'package:hex/hex.dart';
 import '../buffer.dart';
 import 'keyshare.dart';
 import 'tls_msg.dart';
+import '../debug_log.dart';
 
 // =============================================================
 // ALPN helpers
@@ -91,6 +92,7 @@ class PskIdentity {
 class ParsedPreSharedKey {
   final List<PskIdentity> identities;
   final List<Uint8List> binders;
+
   /// Offset, within the ClientHello body (`rawData`), of the first byte of
   /// the 2-byte binders_list_length field. A server validates the first
   /// binder by HMACing the ClientHello prefix that ends at this offset
@@ -453,7 +455,8 @@ class ClientHello extends TlsHandshakeMessage {
           while (buf.readOffset < identityEnd && buf.remaining >= 2) {
             final idLen = buf.pullUint16();
             final idBytes = buf.pullBytes(idLen);
-            final age = (buf.pullUint8() << 24) |
+            final age =
+                (buf.pullUint8() << 24) |
                 (buf.pullUint8() << 16) |
                 (buf.pullUint8() << 8) |
                 buf.pullUint8();
@@ -471,8 +474,7 @@ class ClientHello extends TlsHandshakeMessage {
             parsedPreSharedKey = ParsedPreSharedKey(
               identities: identities,
               binders: binders,
-              bindersListOffsetInBody:
-                  pskExtStartInBody + 2 + identityListLen,
+              bindersListOffsetInBody: pskExtStartInBody + 2 + identityListLen,
             );
           }
           break;
@@ -644,15 +646,15 @@ void main() {
     ),
   );
 
-  print("✅ ClientHello wire length = ${clientHelloWire.length}");
-  print("Handshake type = 0x${clientHelloWire[0].toRadixString(16)}");
+  pdqLog("✅ ClientHello wire length = ${clientHelloWire.length}");
+  pdqLog("Handshake type = 0x${clientHelloWire[0].toRadixString(16)}");
 
   // ==========================================================
   // 2️⃣ Parse ClientHello (strip handshake header)
   // ==========================================================
   final parsed = ClientHello.parse_tls_client_hello(clientHelloWire.sublist(4));
 
-  print(parsed);
+  pdqLog(parsed);
 
   // ✅ sanity checks
   if (parsed.legacyVersion != 0x0303) {
@@ -684,7 +686,7 @@ void main() {
   // ==========================================================
   final rebuilt = parsed.serialize();
 
-  print("✅ Rebuilt ClientHello length = ${rebuilt.length}");
+  pdqLog("✅ Rebuilt ClientHello length = ${rebuilt.length}");
 
   // ==========================================================
   // 4️⃣ Byte‑for‑byte equality check
@@ -692,15 +694,15 @@ void main() {
   final eq = const ListEquality<int>().equals(clientHelloWire, rebuilt);
 
   if (!eq) {
-    print("❌ MISMATCH!");
-    print("Original:");
-    print(HEX.encode(clientHelloWire));
-    print("Rebuilt:");
-    print(HEX.encode(rebuilt));
+    pdqLog("❌ MISMATCH!");
+    pdqLog("Original:");
+    pdqLog(HEX.encode(clientHelloWire));
+    pdqLog("Rebuilt:");
+    pdqLog(HEX.encode(rebuilt));
     throw StateError("ClientHello round‑trip mismatch");
   }
 
-  print("✅ ClientHello parse ⇄ build round‑trip OK");
+  pdqLog("✅ ClientHello parse ⇄ build round‑trip OK");
 }
 
 // void main() {
