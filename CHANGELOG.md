@@ -1,5 +1,19 @@
 ## Unreleased
 
+- **Congestion control is enforced**: new STREAM and DATAGRAM data waits
+  while bytes in flight fill the congestion window (it was computed but
+  never applied). DATAGRAM frames count as in flight and ack-eliciting
+  (RFC 9221 §5.4) but aren't resent; queued datagrams beyond
+  `maxQueuedDatagrams` drop the oldest (`dgramDropped`).
+  `Connection.enforceCongestionWindow` turns it off.
+- **Mutual TLS**: `TlsServerDriver(clientCertSha256:)` sends a
+  CertificateRequest and accepts only that client certificate (its
+  CertificateVerify checked); `TlsClientDriver(clientCertificate:)`
+  answers one. `peerCertificate` on both.
+- RoQ: `RoqSession.server(requireClientCertificate:, clientCertSha256:)`
+  pins the client by its SDP fingerprint, holding its first packets
+  until the pin is known; `RoqSession.client(clientCertificate:)`.
+  `sendRateEstimate`, `rtt` and `datagramsDropped` for rate adaptation.
 - RTP over QUIC (draft-ietf-avtcore-rtp-over-quic-14, ALPN `roq-14`):
   `package:dart_quiche/roq.dart` with the wire format (flow identifiers,
   DATAGRAM and stream framing, error codes) and `RoqSession`, an endpoint

@@ -119,7 +119,9 @@ void main() {
   group('MAX_STREAM_DATA', () {
     test('draining bytes triggers a MAX_STREAM_DATA update to the peer', () {
       final h = _handshake();
-      final client = h.client;
+      // Flow control alone: no ACKs come back to open the congestion
+      // window.
+      final client = h.client..enforceCongestionWindow = false;
       final server = h.server;
 
       // Push a sizeable chunk of data so that on the receive side the

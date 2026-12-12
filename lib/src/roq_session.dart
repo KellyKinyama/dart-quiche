@@ -48,9 +48,12 @@ Uint8List? roqFingerprintDigest(String fingerprint) {
 /// large for a datagram goes on a unidirectional stream of its own.
 /// Packets arrive on [onPacket] from datagrams and streams alike.
 ///
-/// **Server** ([RoqSession.server]): accepts one connection, from
-/// whoever completes the handshake first (like latching symmetric RTP);
-/// a new one only after it ends. It follows the client to a new address
+/// **Server** ([RoqSession.server]): accepts one connection; a new one
+/// only after it ends. With a client certificate pin ([clientCertSha256],
+/// the peer's SDP `a=fingerprint`) only the client holding that
+/// certificate gets in (mutual TLS); until the pin is known
+/// ([requireClientCertificate]) its first packets wait. Without, whoever
+/// completes the handshake first (like latching symmetric RTP). It follows the client to a new address
 /// (RFC 9000 §9): a newer authenticated packet from elsewhere moves the
 /// connection there, validated by a PATH_CHALLENGE, sending at most
 /// three times what the address sent until it answers; one that doesn't
@@ -66,10 +69,14 @@ final class RoqSession {
   RoqSession.server({
     required EcdsaCert certificate,
     required this.send,
+    this.requireClientCertificate = false,
+    Uint8List? clientCertSha256,
     this.idleTimeout = const Duration(seconds: 60),
     this.pathValidationTimeout = const Duration(seconds: 3),
     this.maxDatagramPayload = 1100,
   }) : _certificate = certificate,
+       _clientPin = clientCertSha256,
+       _clientCertificate = null,
        isServer = true,
        keepAliveInterval = null,
        _pin = null,
@@ -84,11 +91,14 @@ final class RoqSession {
     String? hostname,
     TrustStore? trustStore,
     bool verifyCertificate = true,
+    EcdsaCert? clientCertificate,
     this.idleTimeout = const Duration(seconds: 60),
     this.keepAliveInterval = const Duration(seconds: 15),
     this.pathValidationTimeout = const Duration(seconds: 3),
     this.maxDatagramPayload = 1100,
   }) : _certificate = null,
+       _clientCertificate = clientCertificate,
+       requireClientCertificate = false,
        isServer = false,
        _pin = pinnedCertSha256,
        _hostname = hostname,
@@ -108,6 +118,30 @@ final class RoqSession {
   final int maxDatagramPayload;
 
   final EcdsaCert? _certificate;
+
+  /// Client: presented when the server asks (mutual TLS).
+  final EcdsaCert? _clientCertificate;
+
+  /// Server: accept only a client with the certificate [clientCertSha256]
+  /// names; packets wait while it isn't known yet.
+  final bool requireClientCertificate;
+  Uint8List? _clientPin;
+  final List<(Uint8List, InternetAddress, int)> _waiting = [];
+
+  /// Server: the client certificate's SHA-256 (its SDP `a=fingerprint`).
+  /// Applies to the next connection; setting it replays packets that
+  /// waited for it.
+  Uint8List? get clientCertSha256 => _clientPin;
+  set clientCertSha256(Uint8List? pin) {
+    _clientPin = pin;
+    if (pin == null || _waiting.isEmpty) return;
+    final waiting = List.of(_waiting);
+    _waiting.clear();
+    for (final (d, a, p) in waiting) {
+      receive(d, a, p);
+    }
+  }
+
   final Uint8List? _pin;
   final String? _hostname;
   final TrustStore? _trustStore;
@@ -156,6 +190,25 @@ final class RoqSession {
   /// The handshake is done: [sendPacket] sends.
   bool get connected => _connected;
 
+  /// What QUIC's congestion control allows now, in bits per second
+  /// (congestion window / smoothed RTT): the input for rate adaptation of
+  /// the media (draft-14 §8.2). `null` before the connection is up.
+  int? get sendRateEstimate {
+    final conn = _conn;
+    if (conn == null || !_connected) return null;
+    final rtt = conn.recovery.rtt().inMicroseconds;
+    if (rtt <= 0) return null;
+    return conn.recovery.cwnd() * 8 * 1000000 ~/ rtt;
+  }
+
+  /// The smoothed round-trip time, once measured.
+  Duration? get rtt => _connected ? _conn?.recovery.rtt() : null;
+
+  /// Packets dropped while the congestion window was full (stale media
+  /// is dropped, not queued without bound).
+  int get datagramsDropped => _droppedBefore + (_conn?.dgramDropped ?? 0);
+  int _droppedBefore = 0;
+
   /// Where the peer is now (`null` before a server's first client).
   RoqAddress? get peer => _peer;
 
@@ -184,6 +237,7 @@ final class RoqSession {
       verifyValidity: pin == null && _verify,
       trustStore: pin == null && _verify ? _trustStore : null,
       pinnedCertSha256: pin,
+      clientCertificate: _clientCertificate,
       alpns: const [roqAlpn],
     )..start();
     _conn = conn;
@@ -197,6 +251,11 @@ final class RoqSession {
     if (_closed || data.isEmpty) return;
     final from = (address: address, port: port);
     var conn = _conn;
+    if (conn == null && requireClientCertificate && _clientPin == null) {
+      // The client's certificate isn't known yet (its SDP is on its way).
+      if (_waiting.length < 16) _waiting.add((data, address, port));
+      return;
+    }
     if (conn == null) {
       if (!isServer || !_accept(data, from)) {
         rejected++;
@@ -300,6 +359,7 @@ final class RoqSession {
         serverCert: cert,
         originalDcid: odcid,
         alpn: roqAlpn,
+        clientCertSha256: _clientPin,
       );
       _conn = conn;
       _odcid = odcid;
@@ -559,6 +619,8 @@ final class RoqSession {
     _check = null;
     _held.clear();
     _readers.clear();
+    _waiting.clear();
+    _droppedBefore += _conn?.dgramDropped ?? 0;
     _conn = null;
     _server = null;
     _client = null;

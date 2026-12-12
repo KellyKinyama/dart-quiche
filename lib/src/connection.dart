@@ -192,6 +192,20 @@ class Connection {
   /// [dgramSend] but that have not yet been written to the wire.
   final List<Uint8List> _dgramSendQueue = [];
 
+  /// DATAGRAMs queued beyond this (waiting for the congestion window)
+  /// drop the oldest, counted in [dgramDropped].
+  int maxQueuedDatagrams = 32;
+
+  /// DATAGRAMs dropped from a full send queue.
+  int dgramDropped = 0;
+
+  /// Hold new STREAM and DATAGRAM data back while bytes in flight fill the
+  /// congestion window (RFC 9002 §7).
+  bool enforceCongestionWindow = true;
+
+  /// DATAGRAMs waiting to be sent.
+  int get dgramSendQueueLen => _dgramSendQueue.length;
+
   /// FIFO of DATAGRAM frames received from the peer that the
   /// application has not yet drained via [dgramRecv].
   final List<Uint8List> _dgramRecvQueue = [];
@@ -1254,7 +1268,7 @@ class Connection {
 
     // Reserve one maximum-sized packet; ACK-only stays eligible, and recovery
     // exposes its PRR/PTO allowance through cwndAvailable().
-    final congestionLimited =
+    final congestionLimited = enforceCongestionWindow &&
         recovery.cwndAvailable() < recovery.maxDatagramSize;
     final space = spaces.spaces(epoch);
     AckFrame? ackFrame;
@@ -1741,7 +1755,14 @@ class Connection {
     // ack'd we can drop the corresponding ranges from the matching
     // SendBuf. ACK frames themselves are intentionally NOT tracked
     // (RFC 9002 §2 — non-ack-eliciting).
-    final trackedFrames = <Frame>[?cryptoFrame, ...streamFrames, ?hdFrame];
+    // DATAGRAM frames are ack-eliciting and count against the congestion
+    // window (RFC 9221 §5.4), though a lost one is not sent again.
+    final trackedFrames = <Frame>[
+      ?cryptoFrame,
+      ...streamFrames,
+      ?hdFrame,
+      ...dgramFrames,
+    ];
     if (hdFrame != null) _handshakeDoneSent = true;
     final ackEliciting =
       trackedFrames.isNotEmpty ||
@@ -2228,6 +2249,12 @@ class Connection {
       throw QuicError.invalidFrame;
     }
     _dgramSendQueue.add(Uint8List.fromList(data));
+    // Waiting for the congestion window: real-time data goes stale, so
+    // the oldest is dropped rather than queued without bound.
+    while (_dgramSendQueue.length > maxQueuedDatagrams) {
+      _dgramSendQueue.removeAt(0);
+      dgramDropped++;
+    }
     return data.length;
   }
 
