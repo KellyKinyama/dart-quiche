@@ -18,7 +18,8 @@ import 'dart:typed_data';
 import 'package:dart_quiche/src/_pdq/cipher/cert_utils.dart' show EcdsaCert;
 import 'package:dart_quiche/src/_pdq/constants.dart' show KeyPair;
 import 'package:dart_quiche/src/_pdq/handshake/client_hello.dart';
-import 'package:dart_quiche/src/_pdq/handshake/client_hello_builder.dart' as chb;
+import 'package:dart_quiche/src/_pdq/handshake/client_hello_builder.dart'
+    as chb;
 import 'package:dart_quiche/src/_pdq/handshake/psk_offer.dart' show PskOffer;
 import 'package:dart_quiche/src/_pdq/handshake/server_hello.dart'
     show ServerHelloResult, buildServerHelloFromClientHello;
@@ -36,7 +37,8 @@ export 'package:dart_quiche/src/_pdq/handshake/certificate.dart'
     show CertificateMessage, CertificateEntry, buildCertificateMessage;
 export 'package:dart_quiche/src/_pdq/handshake/certificate_verify.dart'
     show buildCertificateVerify;
-export 'package:dart_quiche/src/_pdq/handshake/client_hello.dart' show ClientHello;
+export 'package:dart_quiche/src/_pdq/handshake/client_hello.dart'
+    show ClientHello;
 export 'package:dart_quiche/src/_pdq/handshake/encrypted_extensions.dart'
     show EncryptedExtensions;
 export 'package:dart_quiche/src/_pdq/handshake/finished.dart'
@@ -105,8 +107,9 @@ class TlsClientHandshake {
 
     final ticket = resumption.ticket;
     final binderLen = _binderLenFor(resumption.alg);
-    final ageMs =
-        (now ?? DateTime.now()).difference(ticket.receivedAt).inMilliseconds;
+    final ageMs = (now ?? DateTime.now())
+        .difference(ticket.receivedAt)
+        .inMilliseconds;
     final obfuscatedAge = (ageMs + ticket.ticketAgeAdd) & 0xFFFFFFFF;
 
     final offer = PskOffer(
@@ -134,7 +137,10 @@ class TlsClientHandshake {
       truncatedClientHello: built.truncatedForBinder!,
     );
     built.bytes.setRange(
-        built.binderOffset!, built.binderOffset! + binderLen, binder);
+      built.binderOffset!,
+      built.binderOffset! + binderLen,
+      binder,
+    );
 
     // clientHello (parsed object) is not used by downstream code when
     // resumption is active; only the raw bytes flow into the CRYPTO
@@ -198,6 +204,7 @@ class TlsServerHandshake {
     required Uint8List initialSourceCid,
     String alpn = alpnH3,
     Uint8List? serverRandom,
+    bool requestClientCertificate = false,
   }) {
     final ch = peerClientHello;
     final chBytes = peerClientHelloBytes;
@@ -224,6 +231,7 @@ class TlsServerHandshake {
       originalDestinationConnectionId: originalDestinationCid,
       initialSourceConnectionId: initialSourceCid,
       alpnProtocol: alpn,
+      requestClientCertificate: requestClientCertificate,
     );
     handshakeFlight = artifacts;
     return artifacts;

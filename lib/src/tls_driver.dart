@@ -17,6 +17,9 @@ import 'package:dart_quiche/src/_pdq/handshake/server_hello.dart'
     show ServerHello;
 
 import 'cert_chain.dart' show TrustStore, validateCertChain;
+import '_pdq/handshake/tls_server_builder.dart'
+    as builder
+    show CertificateEntry, buildCertificate, buildServerCertificateVerify;
 import 'cert_utils.dart'
     show
         certIsCurrentlyValid,
@@ -40,6 +43,7 @@ const int _groupX25519 = 0x001d;
 const int _hsEncryptedExtensions = 0x08;
 const int _hsCertificate = 0x0b;
 const int _hsCertificateVerify = 0x0f;
+const int _hsCertificateRequest = 0x0d;
 
 // TLS 1.3 extension types relevant to ALPN extraction (RFC 7301 §3.1).
 const int _extAlpn = 0x0010;
@@ -88,6 +92,18 @@ class TlsServerDriver {
   /// populating the store is the embedding application's job.
   final TicketStore? ticketStore;
 
+  /// SHA-256 of the DER certificate the client must present (mutual TLS,
+  /// RFC 8446 §4.3.2): the server sends a CertificateRequest and accepts
+  /// only that certificate, whose CertificateVerify must hold (as an SDP
+  /// `a=fingerprint` binds a DTLS-SRTP peer, RFC 8122). `null`: no client
+  /// certificate is asked for.
+  final Uint8List? clientCertSha256;
+
+  /// The client's certificate (DER), once verified.
+  Uint8List? get peerCertificate => _peerCertificate;
+  Uint8List? _peerCertificate;
+  final BytesBuilder _clientAccum = BytesBuilder(copy: false);
+
   TlsServerDriver({
     required this.conn,
     required this.serverCert,
@@ -95,6 +111,7 @@ class TlsServerDriver {
     this.alpn = 'h3',
     TlsServerHandshake? tls,
     this.ticketStore,
+    this.clientCertSha256,
   }) : tls = tls ?? TlsServerHandshake();
 
   /// The negotiated ALPN once the server has staged its handshake
@@ -190,9 +207,11 @@ class TlsServerDriver {
         originalDestinationCid: originalDcid,
         initialSourceCid: conn.localCid,
         alpn: alpn,
+        requestClientCertificate: clientCertSha256 != null,
       );
       final flightThroughCv = Uint8List.fromList([
         ...flight.encryptedExtensions,
+        ...?flight.certificateRequest,
         ...flight.certificate,
         ...flight.certificateVerify,
       ]);
@@ -259,25 +278,70 @@ class TlsServerDriver {
 
     if (_sentFlight && !_completedHandshake) {
       final recv = conn.spaces.crypto(Epoch.handshake).cryptoStream.recv;
-      if (recv.ready()) {
+      while (recv.ready()) {
         final scratch = Uint8List(4096);
         final (n, _) = recv.emit(scratch);
-        if (n > 0) {
-          final fin = Uint8List.fromList(Uint8List.sublistView(scratch, 0, n));
-          if (fin.isEmpty || fin[0] != 0x14) {
+        if (n == 0) break;
+        _clientAccum.add(
+          Uint8List.fromList(Uint8List.sublistView(scratch, 0, n)),
+        );
+      }
+      final pending = _clientAccum.toBytes();
+      final flightLen = _completeFlightLength(pending);
+      if (flightLen != null) {
+        final clientFlight = Uint8List.sublistView(pending, 0, flightLen);
+        _clientAccum.clear();
+        final msgs = _splitHandshakeMessages(clientFlight);
+        // Before Finished: the client's Certificate and CertificateVerify,
+        // when one was asked for (RFC 8446 §4.4).
+        final authLen = flightLen - (4 + msgs.last.body.length);
+        final clientAuth = Uint8List.sublistView(clientFlight, 0, authLen);
+        final transcriptPrefix = [
+          ...tls.peerClientHelloBytes!,
+          ..._shBytes!,
+          ..._flightBytes!,
+        ];
+        final pin = clientCertSha256;
+        if (pin != null) {
+          if (msgs.length != 3 ||
+              msgs[0].type != _hsCertificate ||
+              msgs[1].type != _hsCertificateVerify) {
+            throw StateError('client did not present a certificate');
+          }
+          final leaf = _extractLeafCertDer(msgs[0].body);
+          final got = Uint8List.fromList(crypto.sha256.convert(leaf).bytes);
+          if (!_constantTimeEq(got, pin)) {
+            throw StateError('client certificate does not match the pin');
+          }
+          _checkCertificateVerify(
+            leafDer: leaf,
+            cvBody: msgs[1].body,
+            transcriptHash: HandshakeSecrets.transcriptHash(
+              Uint8List.fromList([
+                ...transcriptPrefix,
+                ...Uint8List.sublistView(
+                  clientFlight,
+                  0,
+                  4 + msgs[0].body.length,
+                ),
+              ]),
+            ),
+            context: 'TLS 1.3, client CertificateVerify',
+          );
+          _peerCertificate = leaf;
+        } else if (msgs.length != 1) {
+          throw StateError('unexpected client handshake messages');
+        }
+        {
+          final body = msgs.last.body;
+          if (msgs.last.type != 0x14) {
             throw StateError('expected client Finished (type 0x14)');
           }
-          final bodyLen = (fin[1] << 16) | (fin[2] << 8) | fin[3];
-          final body = Uint8List.sublistView(fin, 4, 4 + bodyLen);
           final received = FinishedMessage.parse(
             QuicBuffer(data: Uint8List.fromList(body)),
           ).verifyData;
           final transcriptAfterCV = HandshakeSecrets.transcriptHash(
-            Uint8List.fromList([
-              ...tls.peerClientHelloBytes!,
-              ..._shBytes!,
-              ..._flightBytes!,
-            ]),
+            Uint8List.fromList([...transcriptPrefix, ...clientAuth]),
           );
           final expected = secrets!.finishedVerifyData(
             trafficSecret: secrets!.cHandshakeTraffic,
@@ -414,6 +478,11 @@ class TlsClientDriver {
   /// DTLS-SRTP's self-signed certificates.
   final Uint8List? pinnedCertSha256;
 
+  /// Presented when the server asks for a client certificate (mutual
+  /// TLS, RFC 8446 §4.4.2): e.g. a self-signed one whose fingerprint the
+  /// server learnt from SDP. Without it an empty Certificate is sent.
+  final EcdsaCert? clientCertificate;
+
   /// The server's leaf certificate (DER), once its CertificateVerify has
   /// been checked.
   Uint8List? get peerCertificate => _peerCertificate;
@@ -470,6 +539,7 @@ class TlsClientDriver {
     this.verifyValidity = true,
     this.trustStore,
     this.pinnedCertSha256,
+    this.clientCertificate,
     this.alpns = const ['h3'],
     this.resumption,
     TlsClientHandshake? tls,
@@ -649,6 +719,25 @@ class TlsClientDriver {
         _handshakeAccum
           ..clear()
           ..add(leftover);
+        // A CertificateRequest (after EncryptedExtensions) asks for our
+        // certificate. The per-message checks below look at the flight
+        // without it; transcripts keep it.
+        final split = _splitHandshakeMessages(flightBytes);
+        final certRequested =
+            split.length > 1 && split[1].type == _hsCertificateRequest;
+        final checkFlight = certRequested
+            ? Uint8List.fromList([
+                ...Uint8List.sublistView(
+                  flightBytes,
+                  0,
+                  4 + split[0].body.length,
+                ),
+                ...Uint8List.sublistView(
+                  flightBytes,
+                  8 + split[0].body.length + split[1].body.length,
+                ),
+              ])
+            : flightBytes;
         {
           // RFC 8446 §4.4.3 — verify the server CertificateVerify
           // signature over the transcript through the Certificate
@@ -661,7 +750,7 @@ class TlsClientDriver {
             alg: _negotiatedAlg!,
           );
 
-          final cmsgs = _splitHandshakeMessages(flightBytes);
+          final cmsgs = _splitHandshakeMessages(checkFlight);
           if (cmsgs.length >= 2 && cmsgs[1].type == _hsCertificate) {
             final chain = _extractCertChainDer(cmsgs[1].body);
             if (chain.isNotEmpty) _peerCertificate = chain.first;
@@ -682,7 +771,7 @@ class TlsClientDriver {
           // asked for. Skipped only when `verifyHostname` is false.
           if (pin == null && verifyHostname) {
             _verifyHostnameMatchesLeafCert(
-              flightBytes: flightBytes,
+              flightBytes: checkFlight,
               hostname: hostname,
             );
           }
@@ -691,7 +780,7 @@ class TlsClientDriver {
           // yet valid. Independent of hostname; skipped only when
           // `verifyValidity` is false (e.g. replaying a fixed fixture).
           if (pin == null && verifyValidity) {
-            _verifyLeafCertValidity(flightBytes: flightBytes);
+            _verifyLeafCertValidity(flightBytes: checkFlight);
           }
 
           // RFC 5280 §6 — when trust anchors are configured, validate the
@@ -699,7 +788,7 @@ class TlsClientDriver {
           // are CAs, every signature verifies, time-valid at now).
           final anchors = trustStore;
           if (pin == null && anchors != null) {
-            _verifyCertChain(flightBytes: flightBytes, trust: anchors);
+            _verifyCertChain(flightBytes: checkFlight, trust: anchors);
           }
 
           // RFC 9000 §7.4: ingest peer transport parameters from the
@@ -763,16 +852,55 @@ class TlsClientDriver {
           secrets = s2;
           conn.spaces.installApplicationKeys(s2, isServer: false);
           conn.processBufferedPackets();
+          // Mutual TLS: our Certificate (and CertificateVerify over the
+          // transcript through it) before Finished.
+          var clientAuth = Uint8List(0);
+          if (certRequested) {
+            final mine = clientCertificate;
+            final certMsg = builder.buildCertificate([
+              if (mine != null) builder.CertificateEntry(cert: mine.cert),
+            ]);
+            clientAuth = Uint8List.fromList([
+              ...certMsg,
+              if (mine != null)
+                ...builder.buildServerCertificateVerify(
+                  cert: mine,
+                  client: true,
+                  transcriptHash: HandshakeSecrets.transcriptHash(
+                    Uint8List.fromList([
+                      ..._chBytes!,
+                      ..._shBytes!,
+                      ...flightBytes,
+                      ...certMsg,
+                    ]),
+                    alg: _negotiatedAlg!,
+                  ),
+                ),
+            ]);
+          }
           final verifyData = s2.finishedVerifyData(
             trafficSecret: s2.cHandshakeTraffic,
-            transcriptHash: transcriptAfterServerFinished,
+            transcriptHash: clientAuth.isEmpty
+                ? transcriptAfterServerFinished
+                : HandshakeSecrets.transcriptHash(
+                    Uint8List.fromList([
+                      ..._chBytes!,
+                      ..._shBytes!,
+                      ...flightBytes,
+                      ...clientAuth,
+                    ]),
+                    alg: _negotiatedAlg!,
+                  ),
           );
           final finishedBytes = buildFinishedMessage(verifyData);
           conn.spaces
               .crypto(Epoch.handshake)
               .cryptoStream
               .send
-              .write(finishedBytes, false);
+              .write(
+                Uint8List.fromList([...clientAuth, ...finishedBytes]),
+                false,
+              );
 
           // RFC 8446 §7.1: derive resumption_master_secret from the
           // transcript hash that ALSO includes the client Finished.
@@ -784,6 +912,7 @@ class TlsClientDriver {
               ..._chBytes!,
               ..._shBytes!,
               ...flightBytes,
+              ...clientAuth,
               ...finishedBytes,
             ]),
             alg: _negotiatedAlg!,
@@ -857,28 +986,6 @@ class TlsClientDriver {
       if (n == 0) break;
       accum.add(Uint8List.sublistView(scratch, 0, n));
     }
-  }
-
-  /// Returns the number of bytes that make up the smallest sequence
-  /// of consecutive complete TLS handshake messages in [buf] that
-  /// ends with a Finished (0x14), or `null` if no such sequence is
-  /// yet available. Per RFC 8446 §4.4.4, the client Finished is
-  /// computed over a transcript that includes the server Finished,
-  /// so we must wait until Finished arrives before responding.
-  /// The handshake-message framing is [type(1)|len(3)|body]
-  /// (RFC 8446 §4).
-  int? _completeFlightLength(Uint8List buf) {
-    var off = 0;
-    while (off < buf.length) {
-      if (off + 4 > buf.length) return null;
-      final type = buf[off];
-      final len = (buf[off + 1] << 16) | (buf[off + 2] << 8) | buf[off + 3];
-      final end = off + 4 + len;
-      if (end > buf.length) return null;
-      off = end;
-      if (type == 0x14) return off;
-    }
-    return null;
   }
 }
 
@@ -1074,35 +1181,59 @@ void _verifyServerCertificateVerify({
       'expected EncryptedExtensions (0x08) first; got 0x${msgs[0].type.toRadixString(16)}',
     );
   }
-  if (msgs[1].type != _hsCertificate) {
+  // An optional CertificateRequest sits between EE and Certificate.
+  final c = msgs[1].type == _hsCertificateRequest ? 2 : 1;
+  final crLen = c == 2 ? 4 + msgs[1].body.length : 0;
+  if (msgs.length < c + 2) {
+    throw StateError('server Handshake flight is missing Certificate/CV');
+  }
+  if (msgs[c].type != _hsCertificate) {
     throw StateError(
-      'expected Certificate (0x0b) second; got 0x${msgs[1].type.toRadixString(16)}',
+      'expected Certificate (0x0b); got 0x${msgs[c].type.toRadixString(16)}',
     );
   }
-  if (msgs[2].type != _hsCertificateVerify) {
+  if (msgs[c + 1].type != _hsCertificateVerify) {
     throw StateError(
-      'expected CertificateVerify (0x0f) third; got 0x${msgs[2].type.toRadixString(16)}',
+      'expected CertificateVerify (0x0f); got 0x${msgs[c + 1].type.toRadixString(16)}',
     );
   }
 
-  final certBody = msgs[1].body;
-  final cvBody = msgs[2].body;
+  final certBody = msgs[c].body;
+  final cvBody = msgs[c + 1].body;
 
-  // Length of the EE + Cert messages (each including their 4-byte
-  // handshake header) inside flightBytes. Equivalent to the offset of
-  // the CV's 4-byte header in flightBytes.
+  // Length of the EE (+ CertificateRequest) + Cert messages (each
+  // including their 4-byte handshake header) inside flightBytes:
+  // the offset of the CV's 4-byte header in flightBytes.
   final eeLen = 4 + msgs[0].body.length;
   final certLen = 4 + certBody.length;
-  final throughCert = Uint8List.sublistView(flightBytes, 0, eeLen + certLen);
+  final throughCert = Uint8List.sublistView(
+    flightBytes,
+    0,
+    eeLen + crLen + certLen,
+  );
 
   final transcriptThroughCert = HandshakeSecrets.transcriptHash(
     Uint8List.fromList([...chBytes, ...shBytes, ...throughCert]),
     alg: alg,
   );
+  _checkCertificateVerify(
+    leafDer: _extractLeafCertDer(certBody),
+    cvBody: cvBody,
+    transcriptHash: transcriptThroughCert,
+    context: 'TLS 1.3, server CertificateVerify',
+  );
+}
 
-  // signed content = 64 octets of 0x20 || "TLS 1.3, server
-  // CertificateVerify" || 0x00 || transcript_hash.
-  const ctx = 'TLS 1.3, server CertificateVerify';
+/// RFC 8446 §4.4.3: [cvBody] is a valid signature by [leafDer]'s key over
+/// [transcriptHash] with [context]. Throws `StateError` otherwise.
+void _checkCertificateVerify({
+  required Uint8List leafDer,
+  required Uint8List cvBody,
+  required Uint8List transcriptHash,
+  required String context,
+}) {
+  final transcriptThroughCert = transcriptHash;
+  final ctx = context;
   final signed = Uint8List.fromList([
     ...List<int>.filled(64, 0x20),
     ...ctx.codeUnits,
@@ -1124,7 +1255,6 @@ void _verifyServerCertificateVerify({
     );
   }
   final sig = Uint8List.sublistView(cvBody, 4, 4 + sigLen);
-  final leafDer = _extractLeafCertDer(certBody);
 
   bool ok;
   switch (scheme) {
@@ -1149,7 +1279,7 @@ void _verifyServerCertificateVerify({
       );
   }
   if (!ok) {
-    throw StateError('server CertificateVerify signature failed verification');
+    throw StateError('$ctx signature failed verification');
   }
 }
 
@@ -1236,4 +1366,26 @@ void _verifyCertChain({
   } on Object catch (e) {
     throw StateError('server certificate chain validation failed: $e');
   }
+}
+
+/// Returns the number of bytes that make up the smallest sequence
+/// of consecutive complete TLS handshake messages in [buf] that
+/// ends with a Finished (0x14), or `null` if no such sequence is
+/// yet available. Per RFC 8446 §4.4.4, the client Finished is
+/// computed over a transcript that includes the server Finished,
+/// so we must wait until Finished arrives before responding.
+/// The handshake-message framing is [type(1)|len(3)|body]
+/// (RFC 8446 §4).
+int? _completeFlightLength(Uint8List buf) {
+  var off = 0;
+  while (off < buf.length) {
+    if (off + 4 > buf.length) return null;
+    final type = buf[off];
+    final len = (buf[off + 1] << 16) | (buf[off + 2] << 8) | buf[off + 3];
+    final end = off + 4 + len;
+    if (end > buf.length) return null;
+    off = end;
+    if (type == 0x14) return off;
+  }
+  return null;
 }

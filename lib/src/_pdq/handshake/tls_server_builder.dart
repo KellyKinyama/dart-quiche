@@ -134,12 +134,16 @@ class CertificateEntry {
 class ServerHandshakeArtifacts {
   final Uint8List serverHello;
   final Uint8List encryptedExtensions;
+
+  /// When the server asks for a client certificate (RFC 8446 §4.3.2).
+  final Uint8List? certificateRequest;
   final Uint8List certificate;
   final Uint8List certificateVerify;
 
   const ServerHandshakeArtifacts({
     required this.serverHello,
     required this.encryptedExtensions,
+    this.certificateRequest,
     required this.certificate,
     required this.certificateVerify,
   });
@@ -471,9 +475,12 @@ Uint8List _ensureDerEncodedEcdsaSignature(Uint8List sig) {
 Uint8List buildServerCertificateVerify({
   required EcdsaCert cert,
   required Uint8List transcriptHash,
+  bool client = false,
 }) {
-  // TLS 1.3 server CertificateVerify context string
-  const contextString = 'TLS 1.3, server CertificateVerify';
+  // TLS 1.3 CertificateVerify context string (RFC 8446 §4.4.3)
+  final contextString = client
+      ? 'TLS 1.3, client CertificateVerify'
+      : 'TLS 1.3, server CertificateVerify';
 
   final toBeSigned = _tls13CertificateVerifyInput(
     contextString: contextString,
@@ -537,6 +544,7 @@ ServerHandshakeArtifacts buildServerHandshakeArtifacts({
 
   // For quic-go example client
   String alpnProtocol = alpnQuicEchoExample,
+  bool requestClientCertificate = false,
 }) {
   final sh = buildServerHello(
     serverRandom: serverRandom,
@@ -556,6 +564,8 @@ ServerHandshakeArtifacts buildServerHandshakeArtifacts({
       ),
     ),
   ]);
+
+  final cr = requestClientCertificate ? buildCertificateRequest() : null;
 
   final cert = buildCertificate([
     CertificateEntry(cert: serverCert.cert),
@@ -583,7 +593,12 @@ ServerHandshakeArtifacts buildServerHandshakeArtifacts({
   // TLS 1.3 CertificateVerify signs over:
   // ClientHello || ServerHello || EncryptedExtensions || Certificate
   final transcriptHashBeforeCertVerify = createHash(
-    Uint8List.fromList([...transcriptPrefixBeforeCertVerify, ...ee, ...cert]),
+    Uint8List.fromList([
+      ...transcriptPrefixBeforeCertVerify,
+      ...ee,
+      ...?cr,
+      ...cert,
+    ]),
   );
 
   final cv = buildServerCertificateVerify(
@@ -594,6 +609,7 @@ ServerHandshakeArtifacts buildServerHandshakeArtifacts({
   return ServerHandshakeArtifacts(
     serverHello: sh,
     encryptedExtensions: ee,
+    certificateRequest: cr,
     certificate: cert,
     certificateVerify: cv,
   );
@@ -630,3 +646,30 @@ ServerHandshakeArtifacts buildServerHandshakeArtifacts({
 //   print('Certificate:        ${HEX.encode(artifacts.certificate)}');
 //   print('CertificateVerify:  ${HEX.encode(artifacts.certificateVerify)}');
 // }
+
+/// A TLS 1.3 CertificateRequest (RFC 8446 §4.3.2): empty context, and
+/// the signature schemes this stack verifies (ecdsa_secp256r1_sha256,
+/// rsa_pss_rsae_sha256).
+Uint8List buildCertificateRequest() {
+  const schemes = [ecdsaP256Sha256, rsaPssRsaeSha256];
+  final algs = <int>[
+    0,
+    schemes.length * 2,
+    for (final sc in schemes) ...[(sc >> 8) & 0xff, sc & 0xff],
+  ];
+  final ext = <int>[
+    0x00,
+    0x0d,
+    (algs.length >> 8) & 0xff,
+    algs.length & 0xff,
+    ...algs,
+  ];
+  final body = <int>[0x00, (ext.length >> 8) & 0xff, ext.length & 0xff, ...ext];
+  return Uint8List.fromList([
+    0x0d,
+    (body.length >> 16) & 0xff,
+    (body.length >> 8) & 0xff,
+    body.length & 0xff,
+    ...body,
+  ]);
+}

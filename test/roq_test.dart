@@ -5,7 +5,8 @@ import 'dart:async';
 import 'dart:io';
 import 'dart:typed_data';
 
-import 'package:dart_quiche/dart_quiche.dart' show generateSelfSignedP256Cert;
+import 'package:dart_quiche/dart_quiche.dart'
+    show EcdsaCert, generateSelfSignedP256Cert;
 import 'package:dart_quiche/roq.dart';
 import 'package:test/test.dart';
 
@@ -142,19 +143,29 @@ void main() {
     late _Peer client;
     late List<(RoqAddress, RoqAddress, RoqPathState)> moves;
 
-    Future<void> connect({Uint8List? pin}) async {
+    Future<void> connect({
+      Uint8List? pin,
+      bool requireClient = false,
+      Uint8List? clientPin,
+      EcdsaCert? clientCert,
+    }) async {
       server = await _Peer.bind();
       client = await _Peer.bind();
       moves = [];
       server.attach(
-        RoqSession.server(certificate: cert, send: server.out)
-          ..onPathChange = (a, b, s) => moves.add((a, b, s)),
+        RoqSession.server(
+          certificate: cert,
+          send: server.out,
+          requireClientCertificate: requireClient,
+          clientCertSha256: clientPin,
+        )..onPathChange = (a, b, s) => moves.add((a, b, s)),
       );
       client.attach(
         RoqSession.client(
           server: server.address,
           send: client.out,
           pinnedCertSha256: pin ?? roqFingerprintDigest(roqFingerprint(cert)),
+          clientCertificate: clientCert,
         ),
       );
       client.session.start();
@@ -249,5 +260,71 @@ void main() {
       await _until(() => server.got.isNotEmpty);
       again.session.close();
     });
+
+    group('mutual TLS (the client pinned by its SDP fingerprint)', () {
+      final phone = generateSelfSignedP256Cert();
+      Uint8List pinOf(EcdsaCert c) => roqFingerprintDigest(roqFingerprint(c))!;
+
+      test('the client holding the pinned certificate gets in', () async {
+        await connect(clientPin: pinOf(phone), clientCert: phone);
+        await _until(() => server.session.connected, 'handshake');
+        client.session.sendPacket(0, _rtp(1));
+        await _until(() => server.got.isNotEmpty);
+      });
+
+      test('another certificate, or none, is refused', () async {
+        for (final other in [generateSelfSignedP256Cert(), null]) {
+          await connect(clientPin: pinOf(phone), clientCert: other);
+          await _until(
+            () =>
+                client.session.failure != null ||
+                server.session.failure != null,
+            'refusal',
+          );
+          await Future<void>.delayed(const Duration(milliseconds: 200));
+          expect(server.session.connected, isFalse);
+          expect(server.session.failure, contains('client'));
+          server.session.close();
+          client.session.close();
+          server.socket.close();
+          client.socket.close();
+        }
+        // tearDown closes these again: harmless.
+        await connect();
+      });
+
+      test('packets wait for a pin that comes later', () async {
+        await connect(requireClient: true, clientCert: phone);
+        await Future<void>.delayed(const Duration(milliseconds: 300));
+        expect(server.session.connected, isFalse);
+        server.session.clientCertSha256 = pinOf(phone);
+        await _until(() => server.session.connected, 'handshake');
+      });
+    });
+
+    test(
+      'congestion control: a burst waits for ACKs, stale media drops',
+      () async {
+        await connect();
+        await _until(
+          () => client.session.connected && server.session.connected,
+          'handshake',
+        );
+        expect(client.session.sendRateEstimate, greaterThan(0));
+        // Without ACKs (the server stops reading) the window fills.
+        final quiet = await RawDatagramSocket.bind(_lo, 0);
+        addTearDown(quiet.close);
+        server.socket.close();
+        for (var i = 0; i < 400; i++) {
+          client.session.sendPacket(0, _rtp(i, 1000));
+        }
+        expect(
+          client.sent.where((n) => n > 1000).length,
+          lessThan(400),
+          reason: 'the congestion window holds the burst back',
+        );
+        expect(client.session.datagramsDropped, greaterThan(0));
+      },
+    );
   });
 }

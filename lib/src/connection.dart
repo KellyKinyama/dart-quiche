@@ -185,6 +185,20 @@ class Connection {
   /// [dgramSend] but that have not yet been written to the wire.
   final List<Uint8List> _dgramSendQueue = [];
 
+  /// DATAGRAMs queued beyond this (waiting for the congestion window)
+  /// drop the oldest, counted in [dgramDropped].
+  int maxQueuedDatagrams = 32;
+
+  /// DATAGRAMs dropped from a full send queue.
+  int dgramDropped = 0;
+
+  /// Hold new STREAM and DATAGRAM data back while bytes in flight fill the
+  /// congestion window (RFC 9002 §7).
+  bool enforceCongestionWindow = true;
+
+  /// DATAGRAMs waiting to be sent.
+  int get dgramSendQueueLen => _dgramSendQueue.length;
+
   /// FIFO of DATAGRAM frames received from the peer that the
   /// application has not yet drained via [dgramRecv].
   final List<Uint8List> _dgramRecvQueue = [];
@@ -1186,7 +1200,10 @@ class Connection {
     // application epoch.
     final dgramFrames = <DatagramFrame>[];
     var dgramBytes = 0;
-    if (epoch == Epoch.application) {
+    // RFC 9002 §7: new data (STREAM, DATAGRAM) goes out only while the
+    // congestion window has room; ACKs, control frames and probes always.
+    final cwndOpen = !enforceCongestionWindow || recovery.cwndAvailable() > 0;
+    if (epoch == Epoch.application && cwndOpen) {
       while (_dgramSendQueue.isNotEmpty) {
         final next = _dgramSendQueue.first.length + 9;
         if (dgramFrames.isNotEmpty &&
@@ -1229,7 +1246,7 @@ class Connection {
     // *next* `send()` call starts from a different stream — preventing
     // any one stream from monopolising the wire.
     final streamFrames = <StreamFrame>[];
-    if (epoch == Epoch.application && _streams.isNotEmpty) {
+    if (epoch == Epoch.application && _streams.isNotEmpty && cwndOpen) {
       final ids = _streams.keys.toList()..sort();
       var streamPayloadUsed = dgramBytes;
       // Visit every stream exactly once per call, starting from the
@@ -1470,7 +1487,14 @@ class Connection {
     // ack'd we can drop the corresponding ranges from the matching
     // SendBuf. ACK frames themselves are intentionally NOT tracked
     // (RFC 9002 §2 — non-ack-eliciting).
-    final trackedFrames = <Frame>[?cryptoFrame, ...streamFrames, ?hdFrame];
+    // DATAGRAM frames are ack-eliciting and count against the congestion
+    // window (RFC 9221 §5.4), though a lost one is not sent again.
+    final trackedFrames = <Frame>[
+      ?cryptoFrame,
+      ...streamFrames,
+      ?hdFrame,
+      ...dgramFrames,
+    ];
     if (hdFrame != null) _handshakeDoneSent = true;
     final ackEliciting =
         trackedFrames.isNotEmpty || pingFrame != null || pmtudPingFrame != null;
@@ -1861,6 +1885,12 @@ class Connection {
     if (cap == null) throw QuicError.invalidState;
     if (data.length > cap - 1) throw QuicError.invalidFrame;
     _dgramSendQueue.add(Uint8List.fromList(data));
+    // Waiting for the congestion window: real-time data goes stale, so
+    // the oldest is dropped rather than queued without bound.
+    while (_dgramSendQueue.length > maxQueuedDatagrams) {
+      _dgramSendQueue.removeAt(0);
+      dgramDropped++;
+    }
     return data.length;
   }
 
