@@ -141,7 +141,10 @@ class Congestion {
     required bool inFlight,
   }) {
     if (inFlight) {
-      updateAppLimited((bytesInFlight + sentBytes) < congestionWindow);
+      // The sender stops once less than a full packet of window is left
+      // (Connection.send), so a window filled to within one packet is fully
+      // used: only with room for another is it application-limited.
+      updateAppLimited(bytesInFlight + sentBytes + maxDatagramSize <= congestionWindow);
       ccOps.onPacketSent(this, sentBytes, bytesInFlight, now);
       prr.onPacketSent(sentBytes);
       if (hystart.enabled && congestionWindow < ssthresh.get()) {

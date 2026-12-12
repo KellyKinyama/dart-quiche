@@ -53,8 +53,14 @@ final class _Peer {
     });
   }
 
+  /// Destination connection IDs of the short-header packets sent.
+  final List<String> dcids = [];
+
   void out(Uint8List d, InternetAddress a, int port) {
     sent.add(d.length);
+    if (d.isNotEmpty && (d[0] & 0x80) == 0 && d.length > 9) {
+      dcids.add(d.sublist(1, 9).join(','));
+    }
     socket.send(d, a, port);
   }
 
@@ -224,6 +230,16 @@ void main() {
         () => client.session.connected && server.session.connected,
         'handshake',
       );
+      // Let spare connection IDs reach both sides.
+      client.session.sendPacket(0, _rtp(0));
+      server.session.sendPacket(0, _rtp(0));
+      await _until(() => server.got.isNotEmpty && client.got.isNotEmpty);
+      await Future<void>.delayed(const Duration(milliseconds: 100));
+      server.got.clear();
+      client.got.clear();
+      final clientIdsBefore = client.dcids.toSet();
+      final serverIdsBefore = server.dcids.toSet();
+      final sentBefore = (client.dcids.length, server.dcids.length);
       final before = client.socket.port;
       await client.rebind();
       expect(client.socket.port, isNot(before));
@@ -238,6 +254,18 @@ void main() {
       server.session.sendPacket(0, _rtp(2));
       await _until(() => server.got.isNotEmpty && client.got.isNotEmpty);
       expect(client.got.single.$2, _rtp(2));
+      // New connection IDs both ways after the move (RFC 9000 §9.5).
+      expect(
+        client.dcids.skip(sentBefore.$1).toSet().intersection(clientIdsBefore),
+        isEmpty,
+      );
+      expect(
+        server.dcids
+            .skip(sentBefore.$2 + 1)
+            .toSet()
+            .intersection(serverIdsBefore),
+        isEmpty,
+      );
     });
 
     test('a server takes a new client after the first one leaves', () async {

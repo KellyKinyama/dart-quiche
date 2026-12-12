@@ -146,6 +146,56 @@ void main() {
     expect(h.client.streamRecv(1, out), (3, true));
   });
 
+  test('switching to a spare connection ID retires the old one', () {
+    final h = _handshake();
+    _settle(h);
+    var n = 0;
+    Uint8List fresh() => Uint8List.fromList(List.filled(8, 0xc0 + n++));
+    final issued = h.server.issueSpareConnectionIds(fresh);
+    expect(issued, hasLength(3), reason: "up to the client's limit of 4");
+    expect(
+      h.client.switchPeerConnectionId(),
+      isFalse,
+      reason: 'nothing received yet',
+    );
+    _settle(h);
+    final before = h.client.peerCid!;
+    expect(h.client.switchPeerConnectionId(), isTrue);
+    expect(h.client.peerCid, issued.first);
+
+    h.client.streamSend(0, Uint8List.fromList([1, 2]), fin: true);
+    final p = h.client.send(Epoch.application)!;
+    expect(p.sublist(1, 9), issued.first, reason: 'short header DCID');
+    h.server.recv(p);
+    expect(h.server.streamRecv(0, Uint8List(8)), (2, true));
+    _settle(h);
+    expect(h.server.takeRetiredLocalConnectionIds().single, before);
+    // A replacement keeps the client's pool full.
+    expect(h.server.issueSpareConnectionIds(fresh), hasLength(1));
+  });
+
+  test('a new path starts congestion control and RTT afresh', () {
+    final h = _handshake();
+    _settle(h);
+    final initialCwnd = h.client.recovery.cwnd();
+    final handshakeRtt = h.client.recovery.rtt();
+    h.client.streamSend(0, Uint8List(60000), fin: true);
+    for (var i = 0; i < 50; i++) {
+      _settle(h);
+      try {
+        h.server.streamRecv(0, Uint8List(65536));
+      } on QuicError {
+        // Nothing new this round.
+      }
+    }
+    expect(h.client.recovery.cwnd(), greaterThan(initialCwnd));
+    expect(h.client.recovery.rtt(), lessThan(handshakeRtt));
+
+    h.client.resetCongestionForNewPath();
+    expect(h.client.recovery.cwnd(), initialCwnd);
+    expect(h.client.recovery.rtt(), const RecoveryConfig().initialRtt);
+  });
+
   test('isPathChallengeAnswered tracks each challenge', () {
     final h = _handshake();
     _settle(h);
