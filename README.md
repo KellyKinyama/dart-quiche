@@ -66,6 +66,10 @@ Tooling:
   `loadSystemTrustStoreAsync()` for the OS roots (PEM bundle on Linux,
   BSD and macOS, `cacerts` on Android, the Root and AuthRoot stores on
   Windows, `SSL_CERT_FILE` / `SSL_CERT_DIR` when set; not iOS).
+- RTP over QUIC (draft-ietf-avtcore-rtp-over-quic-14, ALPN `roq-14`):
+  `package:dart_quiche/roq.dart`, the wire format and `RoqSession`, an
+  endpoint on the caller's UDP socket (used by dart_pabx and
+  flutter_sip_ua).
 - Application helpers on `Connection`: `ping()`, `readableStreamIds`,
   `isPathChallengeAnswered()` (per-challenge path validation, for
   migration). TLS debug output is off unless `quicheDebugLogging`.

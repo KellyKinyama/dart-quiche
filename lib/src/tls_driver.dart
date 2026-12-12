@@ -10,6 +10,8 @@
 
 import 'dart:typed_data';
 
+import 'package:crypto/crypto.dart' as crypto;
+
 import 'package:dart_quiche/src/_pdq/buffer.dart' show QuicBuffer;
 import 'package:dart_quiche/src/_pdq/handshake/server_hello.dart'
     show ServerHello;
@@ -405,6 +407,18 @@ class TlsClientDriver {
   /// based only (suitable behind a trusted TLS terminator).
   final TrustStore? trustStore;
 
+  /// SHA-256 of the DER leaf certificate the server must present (a
+  /// fingerprint learnt out of band, e.g. an SDP `a=fingerprint`, RFC
+  /// 8122). When set, the certificate is accepted on that match alone:
+  /// [hostname], validity and [trustStore] checks are skipped, as for
+  /// DTLS-SRTP's self-signed certificates.
+  final Uint8List? pinnedCertSha256;
+
+  /// The server's leaf certificate (DER), once its CertificateVerify has
+  /// been checked.
+  Uint8List? get peerCertificate => _peerCertificate;
+  Uint8List? _peerCertificate;
+
   /// ALPN protocols offered in the ClientHello, in preference order.
   /// Defaults to `['h3']`. After the server's EncryptedExtensions has
   /// been processed, [negotiatedAlpn] holds the single protocol the
@@ -455,6 +469,7 @@ class TlsClientDriver {
     this.verifyHostname = true,
     this.verifyValidity = true,
     this.trustStore,
+    this.pinnedCertSha256,
     this.alpns = const ['h3'],
     this.resumption,
     TlsClientHandshake? tls,
@@ -646,10 +661,26 @@ class TlsClientDriver {
             alg: _negotiatedAlg!,
           );
 
+          final cmsgs = _splitHandshakeMessages(flightBytes);
+          if (cmsgs.length >= 2 && cmsgs[1].type == _hsCertificate) {
+            final chain = _extractCertChainDer(cmsgs[1].body);
+            if (chain.isNotEmpty) _peerCertificate = chain.first;
+          }
+          final pin = pinnedCertSha256;
+          if (pin != null) {
+            final leaf = _peerCertificate;
+            final got = leaf == null
+                ? null
+                : Uint8List.fromList(crypto.sha256.convert(leaf).bytes);
+            if (got == null || !_constantTimeEq(got, pin)) {
+              throw StateError('server certificate does not match the pin');
+            }
+          }
+
           // RFC 6125 §6 — having authenticated the leaf cert, check
           // that its subjectAltName actually covers the hostname we
           // asked for. Skipped only when `verifyHostname` is false.
-          if (verifyHostname) {
+          if (pin == null && verifyHostname) {
             _verifyHostnameMatchesLeafCert(
               flightBytes: flightBytes,
               hostname: hostname,
@@ -659,7 +690,7 @@ class TlsClientDriver {
           // RFC 5280 §4.1.2.5 — reject a leaf cert that is expired or not
           // yet valid. Independent of hostname; skipped only when
           // `verifyValidity` is false (e.g. replaying a fixed fixture).
-          if (verifyValidity) {
+          if (pin == null && verifyValidity) {
             _verifyLeafCertValidity(flightBytes: flightBytes);
           }
 
@@ -667,7 +698,7 @@ class TlsClientDriver {
           // full certificate_list to a trusted root (names chain, issuers
           // are CAs, every signature verifies, time-valid at now).
           final anchors = trustStore;
-          if (anchors != null) {
+          if (pin == null && anchors != null) {
             _verifyCertChain(flightBytes: flightBytes, trust: anchors);
           }
 

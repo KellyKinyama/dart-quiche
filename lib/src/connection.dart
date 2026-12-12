@@ -1181,12 +1181,20 @@ class Connection {
       }
     }
 
-    // Stage 2c: drain queued DATAGRAM frames (RFC 9221). Only valid
-    // on the application epoch.
+    // Stage 2c: drain queued DATAGRAM frames (RFC 9221), as many as fit
+    // the packet; the rest go in the next ones. Only valid on the
+    // application epoch.
     final dgramFrames = <DatagramFrame>[];
+    var dgramBytes = 0;
     if (epoch == Epoch.application) {
       while (_dgramSendQueue.isNotEmpty) {
+        final next = _dgramSendQueue.first.length + 9;
+        if (dgramFrames.isNotEmpty &&
+            dgramBytes + next > _streamFramesPayloadBudget) {
+          break;
+        }
         dgramFrames.add(DatagramFrame(_dgramSendQueue.removeAt(0)));
+        dgramBytes += next;
       }
     }
 
@@ -1223,7 +1231,7 @@ class Connection {
     final streamFrames = <StreamFrame>[];
     if (epoch == Epoch.application && _streams.isNotEmpty) {
       final ids = _streams.keys.toList()..sort();
-      var streamPayloadUsed = 0;
+      var streamPayloadUsed = dgramBytes;
       // Visit every stream exactly once per call, starting from the
       // cursor. We re-emit one frame per visit; further bytes on the
       // same stream will be drained on subsequent `send()` calls.

@@ -1,5 +1,15 @@
 ## Unreleased
 
+- RTP over QUIC (draft-ietf-avtcore-rtp-over-quic-14, ALPN `roq-14`):
+  `package:dart_quiche/roq.dart` with the wire format (flow identifiers,
+  DATAGRAM and stream framing, error codes) and `RoqSession`, an endpoint
+  on its owner's UDP socket: server or client, certificate pinned by its
+  SDP fingerprint (`roqFingerprint`, `roqFingerprintDigest`), connection
+  migration with path validation and the 3x amplification limit.
+- `TlsClientDriver(pinnedCertSha256:)` accepts the server certificate by
+  its SHA-256 alone (as an SDP `a=fingerprint`); `peerCertificate`.
+- DATAGRAM frames are packed within each packet's payload budget (with
+  the STREAM frames); a burst no longer makes oversized packets.
 - `Connection.ping()`: an ack-eliciting PING on the next 1-RTT packet
   (keep-alive, path probing).
 - `Connection.readableStreamIds`: the streams with data, a FIN or a
