@@ -928,6 +928,12 @@ class Connection {
             _peerCids.remove(s);
             _pendingStreamCtrl.add(RetireConnectionIdFrame(s));
           }
+          // The one in use was retired: move to the oldest left.
+          if (!_peerCids.containsKey(_activePeerCidSeq) &&
+              _peerCids.isNotEmpty) {
+            _activePeerCidSeq = (_peerCids.keys.toList()..sort()).first;
+            peerCid = Uint8List.fromList(_peerCids[_activePeerCidSeq]!.connId);
+          }
         }
         // RFC 9000 §5.1.1: peer must not give us more active CIDs
         // than we advertised. Treat the breach as the spec's
@@ -938,7 +944,8 @@ class Connection {
       } else if (frame is RetireConnectionIdFrame) {
         // RFC 9000 §5.1.2: peer is retiring one of the CIDs we
         // issued. Drop it from our local pool.
-        _localCids.remove(frame.seqNum);
+        final retired = _localCids.remove(frame.seqNum);
+        if (retired != null) _retiredLocalCids.add(retired);
       } else if (frame is DataBlockedFrame) {
         // RFC 9000 §19.12: signalling frame, no state change
         // mandated. Record the peer's reported limit so the
@@ -2309,6 +2316,64 @@ class Connection {
     _seedCidPools();
     return Map.unmodifiable(_localCids);
   }
+
+  /// Sequence number of the peer-issued connection ID we send to.
+  int _activePeerCidSeq = 0;
+
+  /// Our connection IDs the peer retired, until [takeRetiredLocalConnectionIds].
+  final List<Uint8List> _retiredLocalCids = [];
+
+  /// Our connection IDs the peer has retired since the last call: the
+  /// application stops routing them (and may issue replacements with
+  /// [issueSpareConnectionIds]).
+  List<Uint8List> takeRetiredLocalConnectionIds() {
+    final out = List.of(_retiredLocalCids);
+    _retiredLocalCids.clear();
+    return out;
+  }
+
+  /// Issues connection IDs from [fresh] up to the peer's
+  /// `active_connection_id_limit` (RFC 9000 §5.1.1), so the peer has
+  /// unused ones to switch to when either side moves (§9.5). Returns the
+  /// IDs issued: the application routes them to this connection.
+  List<Uint8List> issueSpareConnectionIds(Uint8List Function() fresh) {
+    _seedCidPools();
+    final issued = <Uint8List>[];
+    final rng = Random.secure();
+    while (_localCids.length < _peerActiveConnIdLimit) {
+      final id = fresh();
+      issueConnectionId(
+        id,
+        Uint8List.fromList(List.generate(16, (_) => rng.nextInt(256))),
+      );
+      issued.add(id);
+    }
+    return issued;
+  }
+
+  /// Moves to a peer-issued connection ID not used before, retiring the
+  /// current one (RFC 9000 §9.5): after a change of address, so an
+  /// observer can't link the old path and the new. False when the peer
+  /// has issued no spare one (the current ID stays).
+  bool switchPeerConnectionId() {
+    _seedCidPools();
+    final spare = _peerCids.keys.where((s) => s > _activePeerCidSeq).toList()
+      ..sort();
+    if (spare.isEmpty) return false;
+    final old = _activePeerCidSeq;
+    _activePeerCidSeq = spare.first;
+    peerCid = Uint8List.fromList(_peerCids[_activePeerCidSeq]!.connId);
+    retirePeerConnectionId(old);
+    return true;
+  }
+
+  /// The peer-issued connection ID packets go to now.
+  int get activePeerConnectionIdSeq => _activePeerCidSeq;
+
+  /// Resets the congestion window and RTT estimate after moving to a new
+  /// network path (RFC 9000 §9.4). Not for a NAT rebinding that only
+  /// changed the port: the path is the same.
+  void resetCongestionForNewPath() => recovery.resetForNewPath();
 
   /// Issue a fresh NEW_CONNECTION_ID frame to the peer. Returns the
   /// assigned sequence number so the application can later request

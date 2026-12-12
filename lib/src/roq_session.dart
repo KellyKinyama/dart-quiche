@@ -310,7 +310,15 @@ final class RoqSession {
 
   /// Client: the owner moved to a new socket (a network change). A PING
   /// from it makes the server follow.
+  /// A new connection ID too (RFC 9000 §9.5), so the old address and the
+  /// new can't be linked by it.
   void pathChanged() {
+    _conn?.switchPeerConnectionId();
+    _conn?.resetCongestionForNewPath();
+    _ping();
+  }
+
+  void _ping() {
     final conn = _conn;
     if (conn == null || !_connected) return;
     conn.ping();
@@ -377,13 +385,34 @@ final class RoqSession {
 
   Uint8List? _odcid;
 
+  /// Every connection ID of ours the peer may use (hex).
+  final Set<String> _myCids = {};
+
+  /// Keeps the peer supplied with spare connection IDs of ours, and
+  /// forgets the ones it retired.
+  void _topUpCids(Connection conn) {
+    for (final id in conn.takeRetiredLocalConnectionIds()) {
+      _myCids.remove(_hexOf(id));
+    }
+    for (final id in conn.issueSpareConnectionIds(_cid)) {
+      _myCids.add(_hexOf(id));
+    }
+  }
+
+  static String _hexOf(Uint8List b) =>
+      b.map((x) => x.toRadixString(16).padLeft(2, '0')).join();
+
   /// [d] is addressed to this connection: a short header with our ID, or
   /// a long header to our ID (or, early on, the client's original one).
   bool _ours(Uint8List d) {
     final mine = _localCid;
     if (mine == null) return false;
     if ((d[0] & 0x80) == 0) {
-      return d.length > _cidLength && _eq(d, 1, mine);
+      return d.length > _cidLength &&
+          (_eq(d, 1, mine) ||
+              _myCids.contains(
+                _hexOf(Uint8List.sublistView(d, 1, 1 + _cidLength)),
+              ));
     }
     if (d.length < 6) return false;
     final n = d[5];
@@ -429,6 +458,11 @@ final class RoqSession {
     pending?.timer.cancel();
     _check = null;
     _peer = to;
+    // Toward a new address, a connection ID of the client's not used on
+    // the old one (RFC 9000 §9.5).
+    _conn!.switchPeerConnectionId();
+    // A port-only change is a NAT rebinding on the same path (§9.4).
+    if (from.address != to.address) _conn!.resetCongestionForNewPath();
     if (_validated.contains(_key(to))) {
       _release();
       onPathChange?.call(from, to, RoqPathState.validated);
@@ -493,11 +527,14 @@ final class RoqSession {
       _connected = true;
       final every = keepAliveInterval;
       if (every != null) {
-        _keepAlive = Timer.periodic(every, (_) => pathChanged());
+        _keepAlive = Timer.periodic(every, (_) => _ping());
       }
       onConnected?.call();
     }
-    if (_connected) _read(conn);
+    if (_connected) {
+      _read(conn);
+      _topUpCids(conn);
+    }
     final check = _check;
     if (check != null && conn.isPathChallengeAnswered(check.challenge)) {
       check.timer.cancel();
@@ -620,6 +657,7 @@ final class RoqSession {
     _held.clear();
     _readers.clear();
     _waiting.clear();
+    _myCids.clear();
     _droppedBefore += _conn?.dgramDropped ?? 0;
     _conn = null;
     _server = null;

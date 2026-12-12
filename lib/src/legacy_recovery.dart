@@ -203,7 +203,7 @@ class LegacyRecovery {
   final LossDetectionTimer _lossTimer = LossDetectionTimer();
 
   int ptoCount = 0;
-  final RttStats rttStats;
+  RttStats rttStats;
   int lostSpuriousCount = 0;
   int pktThresh = initialPacketThreshold;
   double timeThresh = initialTimeThreshold;
@@ -216,17 +216,37 @@ class LegacyRecovery {
 
   int outstandingNonAckEliciting = 0;
 
-  final Congestion congestion;
+  Congestion congestion;
 
   final List<Acked> _newlyAcked = [];
 
+  final RecoveryConfig _cfg;
+
   LegacyRecovery.fromConfig(RecoveryConfig cfg)
-    : rttStats = RttStats(
+    : _cfg = cfg,
+      rttStats = RttStats(
         initialRtt: cfg.initialRtt,
         maxAckDelay: cfg.maxAckDelay,
       ),
       maxDatagramSize = cfg.maxSendUdpPayloadSize,
       congestion = Congestion.fromConfig(cfg);
+
+  /// Starts the congestion controller and RTT estimate afresh for a new
+  /// network path (RFC 9000 §9.4): what the old path allowed says
+  /// nothing about this one. Packets already in flight stay tracked.
+  void resetForNewPath() {
+    rttStats = RttStats(
+      initialRtt: _cfg.initialRtt,
+      maxAckDelay: rttStats.maxAckDelay,
+    );
+    congestion = Congestion.fromConfig(_cfg);
+    if (maxDatagramSize != _cfg.maxSendUdpPayloadSize) {
+      final size = maxDatagramSize;
+      maxDatagramSize = _cfg.maxSendUdpPayloadSize;
+      pmtudUpdateMaxDatagramSize(size);
+    }
+    ptoCount = 0;
+  }
 
   // ---------- RecoveryOps surface ----------
 

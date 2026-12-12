@@ -111,7 +111,10 @@ void main() {
       'and queues RETIRE back', () {
     final h = _handshake();
     // Seed: server issues seq 1, client registers it.
-    h.server.issueConnectionId(_bytes(const [1, 1, 1, 1]), Uint8List(16));
+    h.server.issueConnectionId(
+      _bytes(const [1, 1, 1, 1, 1, 1, 1, 1]),
+      Uint8List(16),
+    );
     _ship(h.server, h.client);
     expect(h.client.peerConnectionIds.keys.toSet(), containsAll({0, 1}));
 
@@ -120,7 +123,7 @@ void main() {
       NewConnectionIdFrame(
         seqNum: 2,
         retirePriorTo: 2,
-        connId: _bytes(const [2, 2, 2, 2]),
+        connId: _bytes(const [2, 2, 2, 2, 2, 2, 2, 2]),
         resetToken: Uint8List(16),
       ),
     );
@@ -128,6 +131,9 @@ void main() {
 
     final remaining = h.client.peerConnectionIds.keys.toSet();
     expect(remaining, equals({2}));
+    // The active CID was retired, so the client moved to seq 2.
+    expect(h.client.activePeerConnectionIdSeq, 2);
+    expect(h.client.peerCid, orderedEquals(const [2, 2, 2, 2, 2, 2, 2, 2]));
 
     // The client should have queued RETIRE for the retired seqs and
     // sent them back to the server.

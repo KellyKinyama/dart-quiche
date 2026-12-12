@@ -1,5 +1,18 @@
 ## Unreleased
 
+- **Connection ID rotation** (RFC 9000 §9.5): `issueSpareConnectionIds`
+  keeps the peer supplied with unused IDs (up to its
+  `active_connection_id_limit`, with random reset tokens);
+  `switchPeerConnectionId` moves to one after a change of address and
+  retires the old; `takeRetiredLocalConnectionIds` reports the IDs the
+  peer retired, for routing tables. A NEW_CONNECTION_ID whose
+  retire_prior_to retires the active ID moves to the oldest left (it kept
+  sending to the retired one). `RoqSession` uses all of it.
+- **Congestion state reset on a new path** (RFC 9000 §9.4):
+  `Connection.resetCongestionForNewPath` restarts the congestion window
+  and RTT estimate; `RoqSession` calls it when the client rebinds and
+  when the server follows a client to a new IP (not a port-only NAT
+  rebinding).
 - **Congestion control is enforced**: new STREAM and DATAGRAM data waits
   while bytes in flight fill the congestion window (it was computed but
   never applied). DATAGRAM frames count as in flight and ack-eliciting
