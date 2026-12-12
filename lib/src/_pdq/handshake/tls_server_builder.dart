@@ -15,6 +15,8 @@ import '../cipher/cert_utils.dart';
 import '../cipher/fingerprint.dart';
 import '../cipher/hash.dart';
 import 'server_hello.dart';
+import '../debug_log.dart';
+
 // import '../hash.dart';
 // import '../hkdf.dart';
 // import '../cipher/x25519.dart';
@@ -298,7 +300,7 @@ Uint8List buildEncryptedExtensions(List<BuiltExtension> extensions) {
 
 Uint8List buildCertificate(List<CertificateEntry> certificates) {
   final certList = BytesBuilder();
-  print("Certificates: $certificates");
+  pdqLog("Certificates: $certificates");
 
   for (final c in certificates) {
     certList.add([
@@ -565,9 +567,9 @@ ServerHandshakeArtifacts buildServerHandshakeArtifacts({
   final originalHash = createHash(serverCert.cert);
   final extractedHash = createHash(extractedCertDer);
 
-  print('Original cert hash : ${fingerprint(originalHash)}');
+  pdqLog('Original cert hash : ${fingerprint(originalHash)}');
 
-  print(
+  pdqLog(
     'Server certificate DER SHA256: '
     '${fingerprint(serverCert.cert)}',
   );

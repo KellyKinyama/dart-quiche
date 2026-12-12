@@ -99,6 +99,7 @@ void main() {
       s.send.write(_b('abc'), true);
       s.send.emit(Uint8List(8));
       s.send.ack(0, 3);
+      s.send.ackFin();
       // Send side complete, but recv side hasn't seen fin yet.
       expect(s.send.isComplete(), isTrue);
       expect(s.isComplete(), isFalse);

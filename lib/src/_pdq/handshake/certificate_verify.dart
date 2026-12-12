@@ -14,6 +14,7 @@ import '../cipher/cert_utils.dart';
 import '../cipher/ecdsa.dart';
 import '../cipher/hash.dart';
 import 'tls_msg.dart';
+import '../debug_log.dart';
 
 Uint8List _concat(List<Uint8List> items) {
   final total = items.fold<int>(0, (s, b) => s + b.length);
@@ -165,17 +166,17 @@ void verifyServerCertificateAndSignature({
   // ------------------------------
   final certHash = createHash(certDer);
 
-  print('🔐 [CERT] Extracted DER SHA256 = ${HEX.encode(certHash)}');
-  print('📌 [PIN ] Pinned cert SHA256  = ${HEX.encode(pinnedCertSha256)}');
+  pdqLog('🔐 [CERT] Extracted DER SHA256 = ${HEX.encode(certHash)}');
+  pdqLog('📌 [PIN ] Pinned cert SHA256  = ${HEX.encode(pinnedCertSha256)}');
 
   // ------------------------------
   // Pin comparison
   // ------------------------------
   if (!constantTimeEquals(certHash, pinnedCertSha256)) {
-    print('❌ [PIN ] MISMATCH');
+    pdqLog('❌ [PIN ] MISMATCH');
     throw StateError('❌ Certificate pinning failed');
   } else {
-    print('✅ [PIN ] Match');
+    pdqLog('✅ [PIN ] Match');
   }
 
   // ------------------------------
@@ -195,8 +196,8 @@ void verifyServerCertificateAndSignature({
 
   final signature = certificateVerifyHandshake.sublist(8, 8 + sigLen);
 
-  print('✍️  [CV ] Signature len = $sigLen');
-  print('✍️  [CV ] Signature DER = ${HEX.encode(signature)}');
+  pdqLog('✍️  [CV ] Signature len = $sigLen');
+  pdqLog('✍️  [CV ] Signature DER = ${HEX.encode(signature)}');
 
   // ------------------------------
   // Transcript hash
@@ -210,7 +211,7 @@ void verifyServerCertificateAndSignature({
     ]),
   );
 
-  print('📜 [CV ] Transcript hash = ${HEX.encode(transcriptHash)}');
+  pdqLog('📜 [CV ] Transcript hash = ${HEX.encode(transcriptHash)}');
 
   // ------------------------------
   // TLS 1.3 signing input
@@ -221,14 +222,14 @@ void verifyServerCertificateAndSignature({
   );
 
   final inputHash = sha256.convert(input).bytes;
-  print('📜 [CV ] Signing input SHA256 = ${HEX.encode(inputHash)}');
+  pdqLog('📜 [CV ] Signing input SHA256 = ${HEX.encode(inputHash)}');
 
   // ------------------------------
   // Extract public key
   // ------------------------------
   final publicKey = extractEcdsaPublicKeyFromCertificateDer(certDer);
-  print('🔑 [CERT] Server public key = ${HEX.encode(publicKey)}');
-  print('🔑 [CERT] Public key hash   = ${HEX.encode(createHash(publicKey))}');
+  pdqLog('🔑 [CERT] Server public key = ${HEX.encode(publicKey)}');
+  pdqLog('🔑 [CERT] Public key hash   = ${HEX.encode(createHash(publicKey))}');
 
   // ------------------------------
   // Verify ECDSA signature
@@ -236,11 +237,11 @@ void verifyServerCertificateAndSignature({
   final ok = ecdsaVerify(publicKey, inputHash, signature);
 
   if (!ok) {
-    print('❌ [CV ] Signature verification FAILED');
+    pdqLog('❌ [CV ] Signature verification FAILED');
     throw StateError('❌ CertificateVerify signature invalid');
   }
 
-  print('✅ Server certificate verified');
+  pdqLog('✅ Server certificate verified');
 }
 
 bool constantTimeEquals(Uint8List a, Uint8List b) {

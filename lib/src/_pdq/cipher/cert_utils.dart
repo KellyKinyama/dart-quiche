@@ -167,6 +167,7 @@ import 'package:pointycastle/export.dart' as pc;
 import 'ecdsa.dart';
 import 'fingerprint.dart';
 import 'hash.dart';
+import '../debug_log.dart';
 
 /// ------------------------------------------------------------
 /// Decode PEM -> DER
@@ -232,10 +233,10 @@ EcdsaCert generateSelfSignedCertificate() {
   final pubKey = pair.publicKey as ECPublicKey;
 
   final privateKeyPem = CryptoUtils.encodeEcPrivateKeyToPem(privKey);
-  print("Private Key PEM:\n$privateKeyPem\n");
+  pdqLog("Private Key PEM:\n$privateKeyPem\n");
 
   final publicKeyPem = CryptoUtils.encodeEcPublicKeyToPem(pubKey);
-  print("Public Key PEM:\n$publicKeyPem\n");
+  pdqLog("Public Key PEM:\n$publicKeyPem\n");
 
   final certPem = _generateSelfSignedCertificatePemEcdsa(
     privateKey: privKey,
@@ -246,13 +247,13 @@ EcdsaCert generateSelfSignedCertificate() {
   );
 
   final certDer = decodePemToDer(certPem);
-  print("Certificate PEM: $certPem");
+  pdqLog("Certificate PEM: $certPem");
 
   final rawPublicKey = _encodeECPublicKeyToRaw(pubKey);
   final rawPrivateKey = encodeECPrivateKeyToRaw(privKey);
 
   final fingerPrint = createHash(certDer);
-  print("Certificate finger print: ${fingerprint(fingerPrint)}");
+  pdqLog("Certificate finger print: ${fingerprint(fingerPrint)}");
 
   return EcdsaCert(
     privateKey: rawPrivateKey,
@@ -396,8 +397,9 @@ Uint8List issueEcCertificateDer({
 
   tbs.add(_buildName(subjectDn));
 
-  final spkiDer =
-      decodePemToDer(CryptoUtils.encodeEcPublicKeyToPem(subjectPublicKey));
+  final spkiDer = decodePemToDer(
+    CryptoUtils.encodeEcPublicKeyToPem(subjectPublicKey),
+  );
   tbs.add(ASN1Parser(spkiDer).nextObject());
 
   final extensions = ASN1Sequence();
@@ -610,8 +612,8 @@ Uint8List _encodeECPublicKeyToRaw(ECPublicKey publicKey) {
   final paddedX = bigIntToUint8List(publicKey.Q!.x!.toBigInteger()!);
   final paddedY = bigIntToUint8List(publicKey.Q!.y!.toBigInteger()!);
 
-  print("Padded X length: ${paddedX.length}");
-  print("Padded Y length: ${paddedY.length}");
+  pdqLog("Padded X length: ${paddedX.length}");
+  pdqLog("Padded Y length: ${paddedY.length}");
 
   return Uint8List.fromList([0x04, ...paddedX, ...paddedY]);
 }
@@ -683,7 +685,7 @@ EcdsaCert loadEcdsaCertFromPemStrings({
 
   final fingerPrint = createHash(certDer);
 
-  print("Loaded certificate fingerprint: ${fingerprint(fingerPrint)}");
+  pdqLog("Loaded certificate fingerprint: ${fingerprint(fingerPrint)}");
 
   return EcdsaCert(
     privateKey: rawPrivateKey,
@@ -753,17 +755,17 @@ final Random _pssSaltRng = Random.secure();
 /// the `rsa_pss_rsae_sha256` scheme TLS 1.3 uses for CertificateVerify. The
 /// PSS signer hashes [message] internally, so pass the unhashed input.
 Uint8List rsaPssSha256Sign(pc.RSAPrivateKey key, Uint8List message) {
-  final signer =
-      pc.PSSSigner(pc.RSAEngine(), pc.SHA256Digest(), pc.SHA256Digest());
+  final signer = pc.PSSSigner(
+    pc.RSAEngine(),
+    pc.SHA256Digest(),
+    pc.SHA256Digest(),
+  );
   final salt = Uint8List.fromList(
     List<int>.generate(32, (_) => _pssSaltRng.nextInt(256)),
   );
   signer.init(
     true,
-    pc.ParametersWithSalt(
-      pc.PrivateKeyParameter<pc.RSAPrivateKey>(key),
-      salt,
-    ),
+    pc.ParametersWithSalt(pc.PrivateKeyParameter<pc.RSAPrivateKey>(key), salt),
   );
   return signer.generateSignature(message).bytes;
 }

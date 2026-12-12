@@ -2,6 +2,7 @@ import 'dart:typed_data';
 
 import 'package:elliptic/ecdh.dart';
 import 'package:elliptic/elliptic.dart';
+import '../debug_log.dart';
 
 BigInt privateKeyFromUint8List(Uint8List data) {
   // Ensure the data is not empty
@@ -21,7 +22,7 @@ BigInt privateKeyFromUint8List(Uint8List data) {
 // Convert Uint8List to public key (uncompressed format)
 List<BigInt> publicKeyFromUint8List(Uint8List data) {
   if (data.length != 65 || data[0] != 0x04) {
-    print("Data length: ${data.length}");
+    pdqLog("Data length: ${data.length}");
     throw ArgumentError("Invalid uncompressed public key format");
   }
   BigInt x = BigInt.parse(

@@ -1,3 +1,22 @@
+## Unreleased
+
+- `Connection.ping()`: an ack-eliciting PING on the next 1-RTT packet
+  (keep-alive, path probing).
+- `Connection.readableStreamIds`: the streams with data, a FIN or a
+  reset to read, so applications needn't scan `streamIds`.
+- `Connection.isPathChallengeAnswered(challenge)`: per-challenge path
+  validation, for connection migration (`isPathValidated` is sticky).
+- Fix: a FIN written after a stream's data went out (`streamSend(id,
+  empty, fin: true)`) was never sent; it is now sent on its own and
+  retransmitted if lost. A stream is freed only once its FIN is acked.
+- `loadSystemTrustStore()` / `loadSystemTrustStoreAsync()`: the OS
+  root certificates as a `TrustStore`. `TrustStore` keeps several
+  anchors per subject, ignores duplicates, and `addPem(skipInvalid:)`
+  skips certificates it can't parse.
+- `installInitialKeys` (`handshake_keys.dart`) is exported.
+- The TLS internals no longer print: debug output goes through
+  `quicheDebugLogging` (off by default).
+
 ## 0.1.0-dev.2
 
 - Public API additions in response to xmppx_quic integration feedback

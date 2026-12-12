@@ -70,34 +70,52 @@ class ParsedCert {
 }
 
 /// A set of trusted root/intermediate anchors, indexed by subject Name.
+///
+/// Several anchors may share a subject (a re-keyed root): each is tried.
 class TrustStore {
-  final Map<String, ParsedCert> _bySubject = {};
+  final Map<String, List<ParsedCert>> _bySubject = {};
+  var _length = 0;
 
-  int get length => _bySubject.length;
+  int get length => _length;
 
   /// Add a single DER-encoded anchor certificate.
   void addDer(Uint8List der) {
     final c = parseCert(der);
-    _bySubject[_hex(c.subjectDn)] = c;
+    final same = _bySubject.putIfAbsent(_hex(c.subjectDn), () => []);
+    if (same.any((a) => _listEq(a.der, c.der))) return;
+    same.add(c);
+    _length++;
   }
 
-  /// Add one or more PEM-encoded anchors (a concatenated CA bundle is fine).
-  void addPem(String pem) {
+  /// Add one or more PEM-encoded anchors (a concatenated CA bundle is
+  /// fine). With [skipInvalid] a certificate that doesn't parse (an
+  /// algorithm this validator doesn't know) is skipped instead of
+  /// throwing, as an OS bundle may hold some. Returns how many were added.
+  int addPem(String pem, {bool skipInvalid = false}) {
     const begin = '-----BEGIN CERTIFICATE-----';
     const end = '-----END CERTIFICATE-----';
     var i = 0;
+    var added = 0;
     while (true) {
       final b = pem.indexOf(begin, i);
       if (b < 0) break;
       final e = pem.indexOf(end, b);
       if (e < 0) break;
       final block = pem.substring(b, e + end.length);
-      addDer(decodePemToDer(block));
       i = e + end.length;
+      try {
+        final before = _length;
+        addDer(decodePemToDer(block));
+        added += _length - before;
+      } on Object {
+        if (!skipInvalid) rethrow;
+      }
     }
+    return added;
   }
 
-  ParsedCert? _findBySubject(Uint8List subjectDn) => _bySubject[_hex(subjectDn)];
+  List<ParsedCert> _findBySubject(Uint8List subjectDn) =>
+      _bySubject[_hex(subjectDn)] ?? const [];
 }
 
 /// Validates [chain] (leaf first) against [trust]. Throws [CertChainError]
@@ -130,8 +148,10 @@ void validateCertChain({
       throw CertChainError('broken name chain at position $i');
     }
     if (!issuer.isCa) {
-      throw CertChainError('issuing certificate at position ${i + 1} '
-          'is not a CA (basicConstraints)');
+      throw CertChainError(
+        'issuing certificate at position ${i + 1} '
+        'is not a CA (basicConstraints)',
+      );
     }
     if (!_verifySignedBy(child, issuer)) {
       throw CertChainError('invalid signature on certificate at position $i');
@@ -143,17 +163,27 @@ void validateCertChain({
   // equals its subject Name, so the anchor lookup matches and the signature
   // check verifies the root's self-signature.)
   final top = certs.last;
-  final anchor = trust._findBySubject(top.issuerDn);
-  if (anchor == null) {
+  final anchors = trust._findBySubject(top.issuerDn);
+  if (anchors.isEmpty) {
     throw CertChainError('chain does not terminate at a trusted anchor');
   }
-  _requireTimeValid(anchor, when);
-  if (!anchor.isCa) {
-    throw const CertChainError('trust anchor is not a CA');
+  CertChainError? failure;
+  for (final anchor in anchors) {
+    if (when.isBefore(anchor.notBefore) || when.isAfter(anchor.notAfter)) {
+      failure = const CertChainError(
+        'trust anchor is expired or not yet valid',
+      );
+    } else if (!anchor.isCa) {
+      failure = const CertChainError('trust anchor is not a CA');
+    } else if (!_verifySignedBy(top, anchor)) {
+      failure = const CertChainError(
+        'top certificate is not signed by the anchor',
+      );
+    } else {
+      return;
+    }
   }
-  if (!_verifySignedBy(top, anchor)) {
-    throw const CertChainError('top certificate is not signed by the anchor');
-  }
+  throw failure!;
 }
 
 void _requireTimeValid(ParsedCert c, DateTime when) {
@@ -175,11 +205,17 @@ bool _verifySignedBy(ParsedCert child, ParsedCert issuer) {
       final point = _ecPointFromSpki(issuer.spki);
       if (point.length == 65) {
         return verifyEcdsaP256(
-            rawPublicKey: point, message: digest, signature: sig);
+          rawPublicKey: point,
+          message: digest,
+          signature: sig,
+        );
       }
       if (point.length == 97) {
         return verifyEcdsaP384(
-            rawPublicKey: point, digest: digest, signature: sig);
+          rawPublicKey: point,
+          digest: digest,
+          signature: sig,
+        );
       }
       return false;
     }

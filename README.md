@@ -62,7 +62,13 @@ Tooling:
   compatible with cloudflare/quiche's qlog crate so traces drop
   straight into qvis.
 - Self-signed P-256 cert generator for local testing; `TrustStore` for
-  configuring trust anchors.
+  configuring trust anchors, and `loadSystemTrustStore()` /
+  `loadSystemTrustStoreAsync()` for the OS roots (PEM bundle on Linux,
+  BSD and macOS, `cacerts` on Android, the Root and AuthRoot stores on
+  Windows, `SSL_CERT_FILE` / `SSL_CERT_DIR` when set; not iOS).
+- Application helpers on `Connection`: `ping()`, `readableStreamIds`,
+  `isPathChallengeAnswered()` (per-challenge path validation, for
+  migration). TLS debug output is off unless `quicheDebugLogging`.
 
 ## What's not in the box yet
 
@@ -87,6 +93,7 @@ lib/src/h3_connection.dart  HTTP/3 connection + control streams
 lib/src/qpack.dart          QPACK encoder + decoder
 lib/src/tls_driver.dart     TLS 1.3 client/server drivers
 lib/src/cert_chain.dart     TrustStore + chain-to-root validation
+lib/src/system_trust.dart   OS root store loader
 lib/src/cert_utils.dart     Cert parse / validity / signature verify
 lib/src/{cubic,reno,...}    Congestion controllers
 bin/echo_server.dart        Minimal raw-QUIC echo server

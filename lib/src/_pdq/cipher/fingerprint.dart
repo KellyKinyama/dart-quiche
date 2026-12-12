@@ -1,6 +1,7 @@
 // import 'dart:convert';
 import 'package:crypto/crypto.dart';
 import 'dart:typed_data';
+import '../debug_log.dart';
 
 String fingerprint(Uint8List certDer) {
   // Create SHA-256 fingerprint
@@ -8,7 +9,7 @@ String fingerprint(Uint8List certDer) {
 
   // Convert to uppercase hexadecimal representation
   String fingerprintHex = fingerprint.toString().toUpperCase();
-  print("Fingerprint: $fingerprintHex");
+  pdqLog("Fingerprint: $fingerprintHex");
   // Format the digest as a colon-separated string
   String fingerprintOut = fingerprintHex;
   fingerprintOut = fingerprintOut

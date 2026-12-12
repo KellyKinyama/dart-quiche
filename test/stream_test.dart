@@ -151,6 +151,8 @@ void main() {
       s.emit(Uint8List(32));
       expect(s.isComplete(), isFalse);
       s.ack(0, 10);
+      expect(s.isComplete(), isFalse, reason: 'FIN not acked yet');
+      s.ackFin();
       expect(s.isComplete(), isTrue);
     });
 

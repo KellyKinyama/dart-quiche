@@ -499,11 +499,12 @@ class Connection {
   }) {
     final r = rng ?? Random();
     // RFC 9000 §15: a GREASE version has the pattern 0x?a?a?a?a.
-    final grease = 0x0a0a0a0a |
+    final grease =
+        0x0a0a0a0a |
         ((r.nextInt(16) << 28) & 0xf0000000) |
         ((r.nextInt(16) << 20) & 0x00f00000) |
         ((r.nextInt(16) << 12) & 0x0000f000) |
-        ((r.nextInt(16) << 4)  & 0x000000f0);
+        ((r.nextInt(16) << 4) & 0x000000f0);
     final versions = supportedVersions ?? [protocolVersionV1, grease];
     // First byte: form bit must be set; the rest is unconstrained per
     // §17.2.1, but we set the fixed bit and randomise the lower nibble
@@ -512,7 +513,8 @@ class Connection {
     // DCID echoes the client's SCID; SCID echoes the client's DCID.
     final dcid = clientScid;
     final scid = clientDcid;
-    final size = 1 + 4 + 1 + dcid.length + 1 + scid.length + 4 * versions.length;
+    final size =
+        1 + 4 + 1 + dcid.length + 1 + scid.length + 4 * versions.length;
     final out = Uint8List(size);
     var i = 0;
     out[i++] = firstByte;
@@ -546,8 +548,8 @@ class Connection {
   /// transport parameter.
   Uint8List? get originalDestinationConnectionId =>
       _originalDestConnectionId == null
-          ? null
-          : Uint8List.fromList(_originalDestConnectionId);
+      ? null
+      : Uint8List.fromList(_originalDestConnectionId);
 
   /// SCID from the Retry packet, if one was accepted; the server
   /// must echo this back via `retry_source_connection_id`.
@@ -594,11 +596,7 @@ class Connection {
     // Re-derive Initial-epoch (Open, Seal) against the new DCID
     // (RFC 9001 §5.2 — Initial keys are keyed by the client's
     // destination CID, and Retry rotates that CID).
-    spaces.installInitialKeys(
-      cid: peerCid!,
-      version: version,
-      isServer: false,
-    );
+    spaces.installInitialKeys(cid: peerCid!, version: version, isServer: false);
     // Reset the Initial PN space so the resent ClientHello uses
     // PN 0..N under the new keys. Retry is the very first server
     // packet, so we haven't received any Initial yet — only the
@@ -865,7 +863,10 @@ class Connection {
           (c) => _bytesEqual(c, frame.data),
         );
         if (idx >= 0) {
-          _outstandingPathChallenges.removeAt(idx);
+          _answeredPathChallenges.add(_outstandingPathChallenges.removeAt(idx));
+          if (_answeredPathChallenges.length > 8) {
+            _answeredPathChallenges.removeAt(0);
+          }
           _pathValidated = true;
         }
       } else if (frame is DatagramFrame) {
@@ -1098,7 +1099,10 @@ class Connection {
         cc.cryptoStream.send.retransmit(lost.data.offset, lost.data.len);
       } else if (lost is StreamFrame) {
         final s = _streams[lost.streamId];
-        if (s != null) s.send.retransmit(lost.data.offset, lost.data.len);
+        if (s != null) {
+          s.send.retransmit(lost.data.offset, lost.data.len);
+          if (lost.data.fin) s.send.retransmitFin();
+        }
       }
     }
 
@@ -1280,6 +1284,16 @@ class Connection {
       pingFrame = const PingFrame();
       recovery.pingSent(epoch);
     }
+    // An application [ping]: any ack-eliciting frame will do.
+    if (epoch == Epoch.application && _pingRequested) {
+      _pingRequested = false;
+      if (cryptoFrame == null &&
+          streamFrames.isEmpty &&
+          hdFrame == null &&
+          ctrlFrames.isEmpty) {
+        pingFrame ??= const PingFrame();
+      }
+    }
 
     if (cryptoFrame == null &&
         ackFrame == null &&
@@ -1311,7 +1325,8 @@ class Connection {
         _pmtudProbePn == null) {
       // Need the probe itself to be ack-eliciting. If the packet has
       // no ack-eliciting payload yet, attach a PING.
-      final alreadyEliciting = cryptoFrame != null ||
+      final alreadyEliciting =
+          cryptoFrame != null ||
           streamFrames.isNotEmpty ||
           hdFrame != null ||
           pingFrame != null;
@@ -1449,9 +1464,8 @@ class Connection {
     // (RFC 9002 §2 — non-ack-eliciting).
     final trackedFrames = <Frame>[?cryptoFrame, ...streamFrames, ?hdFrame];
     if (hdFrame != null) _handshakeDoneSent = true;
-    final ackEliciting = trackedFrames.isNotEmpty ||
-        pingFrame != null ||
-        pmtudPingFrame != null;
+    final ackEliciting =
+        trackedFrames.isNotEmpty || pingFrame != null || pmtudPingFrame != null;
     if (ackEliciting) {
       // Sending an ack-eliciting packet also resets the idle timer
       // (RFC 9000 §10.1.1).
@@ -1516,11 +1530,11 @@ class Connection {
   /// is pending across any epoch. Integrators that just want to pump
   /// `while ((d = conn.sendNext()) != null) socket.send(d, ...)` should
   /// prefer this over the per-epoch [send] loop.
-  Uint8List? sendNext() => sendDatagram(
-        const [Epoch.initial, Epoch.handshake, Epoch.application],
-      );
+  Uint8List? sendNext() =>
+      sendDatagram(const [Epoch.initial, Epoch.handshake, Epoch.application]);
 
-  static Epoch _epochFor(PacketType t) {    switch (t) {
+  static Epoch _epochFor(PacketType t) {
+    switch (t) {
       case PacketType.initial:
         return Epoch.initial;
       case PacketType.handshake:
@@ -1872,6 +1886,29 @@ class Connection {
   /// been observed.
   bool get isPathValidated => _pathValidated;
 
+  /// Drops [epoch]'s keys and packet-number space and forgets its
+  /// packets in flight for loss recovery (RFC 9001 §4.9, RFC 9002
+  /// §6.4): left in flight, a PTO would keep probing a space nothing can
+  /// be sent in any more, and data lost in 1-RTT packets would never be
+  /// retransmitted.
+  void discardEpoch(Epoch epoch) {
+    spaces.dropEpochState(epoch);
+    recovery.onPktNumSpaceDiscarded(
+      epoch: epoch,
+      handshakeStatus: _handshakeStatus(),
+      now: DateTime.now(),
+    );
+  }
+
+  /// True once the peer has echoed [challenge] (a payload given to
+  /// [sendPathChallenge]) in a PATH_RESPONSE: validation of the path
+  /// that challenge went out on succeeded (RFC 9000 §8.2.3). The last
+  /// eight answered challenges are remembered.
+  bool isPathChallengeAnswered(Uint8List challenge) =>
+      _answeredPathChallenges.any((c) => _bytesEqual(c, challenge));
+
+  final List<Uint8List> _answeredPathChallenges = [];
+
   /// Test-only: queue an arbitrary control frame to be emitted in the
   /// next application-epoch packet. Used by unit tests to exercise
   /// inbound handlers for frames the public API does not yet
@@ -1905,6 +1942,23 @@ class Connection {
     final s = _streams[id];
     return s != null && s.isReadable();
   }
+
+  /// Ids of the streams with readable data, a FIN or a reset to
+  /// collect via [streamRecv], so an application needn't scan
+  /// [streamIds] for them.
+  Iterable<int> get readableStreamIds => [
+    for (final e in _streams.entries)
+      if (e.value.isReadable()) e.key,
+  ];
+
+  /// Queue a PING (RFC 9000 §19.2) for the next application-epoch
+  /// packet: it elicits an ACK, keeping the connection (its idle timer,
+  /// NAT bindings) alive and probing the path.
+  void ping() {
+    _pingRequested = true;
+  }
+
+  bool _pingRequested = false;
 
   /// Ids of every stream the QUIC layer currently tracks (either
   /// direction). Lets higher layers discover peer-opened streams —
@@ -2316,9 +2370,7 @@ class Connection {
     close(
       errorCode: appErrorCode,
       isApp: true,
-      reason: reason == null
-          ? null
-          : Uint8List.fromList(reason.codeUnits),
+      reason: reason == null ? null : Uint8List.fromList(reason.codeUnits),
     );
   }
 
@@ -2469,6 +2521,7 @@ class Connection {
         final s = _streams[f.streamId];
         if (s != null) {
           s.send.ackAndDrop(f.data.offset, f.data.len);
+          if (f.data.fin) s.send.ackFin();
         }
       }
     }

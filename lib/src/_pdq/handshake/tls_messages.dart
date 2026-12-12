@@ -13,6 +13,7 @@ import 'certificate.dart';
 import 'certificate_verify.dart';
 import 'finished.dart';
 import 'tls_msg.dart';
+import '../debug_log.dart';
 
 List<TlsHandshakeMessage> parseTlsMessages(
   Uint8List cryptoData,
@@ -27,7 +28,7 @@ List<TlsHandshakeMessage> parseTlsMessages(
     final msgType = buffer.pullUint8();
     final length = buffer.pullUint24();
 
-    print("handshake length: $length");
+    pdqLog("handshake length: $length");
 
     final body = buffer.pullBytes(length);
     final bodyBuf = QuicBuffer(data: body);
@@ -35,12 +36,12 @@ List<TlsHandshakeMessage> parseTlsMessages(
     switch (msgType) {
       case 0x01: // ClientHello
         final ch = parseClientHelloBody(bodyBuf);
-        print("Serialized: ${HEX.encode(ch.build_tls_client_hello())}");
+        pdqLog("Serialized: ${HEX.encode(ch.build_tls_client_hello())}");
         messages.add(ch);
         break;
 
       case 0x02: // ServerHello
-        print("✅ ServerHello received (${length} bytes)");
+        pdqLog("✅ ServerHello received (${length} bytes)");
         final sh = ServerHello.parse(bodyBuf);
         // if (quicSession != null) {
         //   quicSession.encryptionLevel = EncryptionLevel.handshake;
@@ -50,26 +51,26 @@ List<TlsHandshakeMessage> parseTlsMessages(
         break;
 
       case 0x08: // Encrypted Extensions
-        print("✅ EncryptedExtensions received (${length} bytes)");
+        pdqLog("✅ EncryptedExtensions received (${length} bytes)");
         final ee = EncryptedExtensions.parse(bodyBuf);
-        print("ee: $ee");
+        pdqLog("ee: $ee");
         messages.add(ee);
         break;
 
       case 0x0B: // Certificate
-        print("✅ Certificate received (${length} bytes)");
+        pdqLog("✅ Certificate received (${length} bytes)");
         final cert = CertificateMessage.parse(bodyBuf);
         messages.add(cert);
         break;
 
       case 0x0F: // CertificateVerify
-        print("✅ CertificateVerify received (${length} bytes)");
+        pdqLog("✅ CertificateVerify received (${length} bytes)");
         final cv = CertificateVerify.parse(bodyBuf);
         messages.add(cv);
         break;
 
       case 0x14: // Finished
-        print("✅ Finished received (${length} bytes)");
+        pdqLog("✅ Finished received (${length} bytes)");
         final fin = FinishedMessage.parse(bodyBuf);
         messages.add(fin);
 
@@ -81,7 +82,7 @@ List<TlsHandshakeMessage> parseTlsMessages(
         break;
 
       default:
-        print("⚠️ Unknown handshake message: type=$msgType len=$length");
+        pdqLog("⚠️ Unknown handshake message: type=$msgType len=$length");
         messages.add(
           UnknownHandshakeMessage(msgType, bodyBuf.pullBytes(bodyBuf.length)),
         );

@@ -35,6 +35,10 @@ class SendBuf {
 
   int? _blockedAt;
   int? _finOff;
+
+  /// A frame carrying the FIN has been emitted / acknowledged.
+  bool _finSent = false;
+  bool _finAcked = false;
   bool _shutdown = false;
 
   /// Acked offset ranges.
@@ -61,10 +65,21 @@ class SendBuf {
   /// True when the application has written through fin.
   bool isFin() => _finOff == _off;
 
-  /// True when all stream data has been acked.
+  /// True when the FIN still has to go out on its own: every byte has
+  /// been emitted but no frame carried the FIN yet (it was written after
+  /// the data was sent, or the frame carrying it was lost).
+  bool get finPending =>
+      !_shutdown &&
+      _finOff != null &&
+      _finOff == _off &&
+      !_finSent &&
+      offFront() == _off;
+
+  /// True when all stream data and the FIN have been acked.
   bool isComplete() {
     final f = _finOff;
     if (f == null) return false;
+    if (!_finAcked && !_shutdown && _error == null) return false;
     if (_acked.length != 1) return false;
     final r = _acked.ranges.first;
     return r.start == 0 && r.end == f;
@@ -189,6 +204,7 @@ class SendBuf {
     }
 
     final fin = _finOff == nextOff;
+    if (fin) _finSent = true;
     if (nextOff > _emitOff) _emitOff = nextOff;
     return (out.length - outLen, fin);
   }
@@ -199,6 +215,14 @@ class SendBuf {
 
   void updateBlockedAt(int? v) {
     _blockedAt = v;
+  }
+
+  /// The frame that carried the FIN was acknowledged.
+  void ackFin() => _finAcked = true;
+
+  /// The frame that carried the FIN was lost: send it again.
+  void retransmitFin() {
+    if (!_finAcked) _finSent = false;
   }
 
   void ack(int off, int len) {

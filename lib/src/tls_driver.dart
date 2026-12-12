@@ -11,7 +11,8 @@
 import 'dart:typed_data';
 
 import 'package:dart_quiche/src/_pdq/buffer.dart' show QuicBuffer;
-import 'package:dart_quiche/src/_pdq/handshake/server_hello.dart' show ServerHello;
+import 'package:dart_quiche/src/_pdq/handshake/server_hello.dart'
+    show ServerHello;
 
 import 'cert_chain.dart' show TrustStore, validateCertChain;
 import 'cert_utils.dart'
@@ -283,7 +284,7 @@ class TlsServerDriver {
           if (!_constantTimeEq(received, expected)) {
             throw StateError('client Finished verify_data mismatch');
           }
-          conn.spaces.dropEpochState(Epoch.initial);
+          conn.discardEpoch(Epoch.initial);
           _completedHandshake = true;
           advanced = true;
         }
@@ -492,7 +493,8 @@ class TlsClientDriver {
   /// in arrival order. Each ticket can be bundled with
   /// [HandshakeSecrets.resumptionMasterSecret] to build a
   /// [ResumptionState] for 0-RTT on a future connection.
-  List<SessionTicket> get receivedTickets => List.unmodifiable(_receivedTickets);
+  List<SessionTicket> get receivedTickets =>
+      List.unmodifiable(_receivedTickets);
 
   /// Most recent peer-transport-params extension blob, captured at EE
   /// parse time. Stash this in [ResumptionState.remoteTransportParams]
@@ -523,8 +525,7 @@ class TlsClientDriver {
       alg: _negotiatedAlg ?? Algorithm.aes128Gcm,
       ticket: _receivedTickets.first,
       resumptionMasterSecret: rms,
-      remoteTransportParams:
-          _peerTransportParamsBlob ?? Uint8List(0),
+      remoteTransportParams: _peerTransportParamsBlob ?? Uint8List(0),
     );
   }
 
@@ -747,8 +748,7 @@ class TlsClientDriver {
           // We need this to mint a SessionTicket-backed ResumptionState
           // once the server sends NewSessionTicket on the application
           // epoch.
-          final transcriptAfterClientFinished =
-              HandshakeSecrets.transcriptHash(
+          final transcriptAfterClientFinished = HandshakeSecrets.transcriptHash(
             Uint8List.fromList([
               ..._chBytes!,
               ..._shBytes!,
@@ -766,7 +766,7 @@ class TlsClientDriver {
           );
 
           _processedHandshakeFlight = true;
-          conn.spaces.dropEpochState(Epoch.initial);
+          conn.discardEpoch(Epoch.initial);
           _completedHandshake = true;
           advanced = true;
         }
@@ -784,16 +784,16 @@ class TlsClientDriver {
         var off = 0;
         while (off + 4 <= buf.length) {
           final type = buf[off];
-          final len = (buf[off + 1] << 16) |
-              (buf[off + 2] << 8) |
-              buf[off + 3];
+          final len = (buf[off + 1] << 16) | (buf[off + 2] << 8) | buf[off + 3];
           if (off + 4 + len > buf.length) break;
           final bodyEnd = off + 4 + len;
           if (type == 0x04) {
             try {
-              _receivedTickets.add(SessionTicket.parse(
-                Uint8List.sublistView(buf, off + 4, bodyEnd),
-              ));
+              _receivedTickets.add(
+                SessionTicket.parse(
+                  Uint8List.sublistView(buf, off + 4, bodyEnd),
+                ),
+              );
               advanced = true;
             } on FormatException {
               // Malformed ticket: skip but keep parsing — the peer's
@@ -1001,7 +1001,6 @@ List<Uint8List> _extractCertChainDer(Uint8List certBody) {
   return out;
 }
 
-
 ///
 /// 1. Splits [flightBytes] into EncryptedExtensions, Certificate,
 ///    CertificateVerify.
@@ -1166,10 +1165,7 @@ void verifyLeafCertValidityForTesting({
   DateTime? now,
 }) => _verifyLeafCertValidity(flightBytes: flightBytes, now: now);
 
-void _verifyLeafCertValidity({
-  required Uint8List flightBytes,
-  DateTime? now,
-}) {
+void _verifyLeafCertValidity({required Uint8List flightBytes, DateTime? now}) {
   final msgs = _splitHandshakeMessages(flightBytes);
   if (msgs.length < 2 || msgs[1].type != _hsCertificate) {
     throw StateError(
