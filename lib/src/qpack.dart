@@ -32,6 +32,7 @@ class QpackError implements Exception {
   static const headerListTooLarge = QpackError._('HeaderListTooLarge');
   static const dynamicTableTooSmall = QpackError._('DynamicTableTooSmall');
   static const decompressionFailed = QpackError._('DecompressionFailed');
+  static const decoderStreamError = QpackError._('DecoderStreamError');
 
   @override
   bool operator ==(Object other) => other is QpackError && other.name == name;
@@ -48,6 +49,10 @@ class QpackError implements Exception {
 class QpackEncoder {
   final _DynamicTable _dyn = _DynamicTable();
   final List<int> _encoderStream = <int>[];
+  final _InstructionBuffer _decoderInstructions = _InstructionBuffer();
+  final Map<int, List<_OutstandingSection>> _outstandingSections = {};
+  int _knownReceivedCount = 0;
+  int _maxBlockedStreams = 0;
 
   /// How many times each (name, value) pair has been encoded since
   /// construction. Used by [encode] to decide whether to proactively
@@ -63,13 +68,26 @@ class QpackEncoder {
   /// blocks then encode it as a one-byte dynamic-indexed reference.
   int insertionThreshold = 2;
 
-  QpackEncoder();
+  QpackEncoder({int maxBlockedStreams = 0}) {
+    setMaxBlockedStreams(maxBlockedStreams);
+  }
+
+  int get blockedStreamCount => _outstandingSections.values.where((sections) =>
+      sections.any((section) => section.requiredInsertCount > _knownReceivedCount)).length;
+
+  void setMaxBlockedStreams(int value) {
+    if (value < 0 || value < blockedStreamCount) {
+      throw ArgumentError.value(value, 'value', 'below the current blocked stream count');
+    }
+    _maxBlockedStreams = value;
+  }
 
   /// Current capacity of our local dynamic table in octets.
   int get capacity => _dyn.capacity;
 
   /// Number of insertions we have performed since connection start.
   int get insertCount => _dyn.insertCount;
+  int get knownReceivedCount => _knownReceivedCount;
 
   /// Drain pending encoder-stream bytes (Set Dynamic Table Capacity,
   /// Insert with Literal Name, Insert with Name Reference, Duplicate)
@@ -84,9 +102,14 @@ class QpackEncoder {
   /// Resize the local dynamic table and emit Set Dynamic Table
   /// Capacity (RFC 9204 §4.3.1) on the encoder stream. The peer's
   /// SETTINGS_QPACK_MAX_TABLE_CAPACITY must already permit [v].
-  void setCapacity(int v) {
-    _dyn.maxAllowedCapacity = v;
-    _dyn.setCapacity(v);
+  /// [maxCapacity] supplies that negotiated limit when it exceeds [v];
+  /// omitting it preserves the largest previously configured capacity.
+  void setCapacity(int v, {int? maxCapacity}) {
+    final maximum = maxCapacity ??
+        (v > _dyn.maxAllowedCapacity ? v : _dyn.maxAllowedCapacity);
+    if (v > maximum) throw QpackError.dynamicTableTooSmall;
+    _dyn.setCapacity(v, canEvict: _canEvict);
+    _dyn.maxAllowedCapacity = maximum;
     final tmp = Uint8List(16);
     final w = Octets.withSlice(tmp);
     encodeInt(v, 0x20, 5, w);
@@ -100,7 +123,7 @@ class QpackEncoder {
   /// encoder stream. Returns the entry's absolute index, or null if
   /// the entry alone would exceed the current capacity.
   int? insertLiteral(Uint8List name, Uint8List value) {
-    if (!_dyn.insert(name, value)) return null;
+    if (!_dyn.insert(name, value, canEvict: _canEvict)) return null;
     final tmp = Uint8List(16 + name.length + value.length);
     final w = Octets.withSlice(tmp);
     // 0b01_H_xxxxx with H=0 (raw name); prefix-5 length, then bytes.
@@ -113,32 +136,53 @@ class QpackEncoder {
     return _dyn.insertCount - 1;
   }
 
+  bool _canEvict(int absoluteIndex) {
+    if (absoluteIndex >= _knownReceivedCount) return false;
+    for (final sections in _outstandingSections.values) {
+      for (final section in sections) {
+        if (section.references.contains(absoluteIndex)) return false;
+      }
+    }
+    return true;
+  }
+
   /// Consume bytes the peer wrote on its QPACK decoder stream
   /// (Section Acknowledgement, Stream Cancellation, Insert Count
-  /// Increment per RFC 9204 §4.4). Currently parsed but not acted on
-  /// — we do not yet evict against acks.
+  /// Increment per RFC 9204 §4.4), updating outstanding sections and
+  /// the Known Received Count.
   void decoderStream(Uint8List buf) {
-    if (buf.isEmpty) return;
-    final b = Octets.withSlice(Uint8List.fromList(buf));
-    while (b.cap > 0) {
+    _decoderInstructions.process(buf, (b) {
       final first = b.peekU8();
       if ((first & 0x80) != 0) {
         // 0b1xxxxxxx — Section Acknowledgement, prefix-7 stream id.
-        decodeInt(b, 7);
+        final streamId = decodeInt(b, 7);
+        final sections = _outstandingSections[streamId];
+        if (sections == null || sections.isEmpty) {
+          throw QpackError.decoderStreamError;
+        }
+        final section = sections.removeAt(0);
+        if (sections.isEmpty) _outstandingSections.remove(streamId);
+        if (section.requiredInsertCount > _knownReceivedCount) {
+          _knownReceivedCount = section.requiredInsertCount;
+        }
       } else if ((first & 0x40) != 0) {
         // 0b01xxxxxx — Stream Cancellation, prefix-6 stream id.
-        decodeInt(b, 6);
+        _outstandingSections.remove(decodeInt(b, 6));
       } else {
         // 0b00xxxxxx — Insert Count Increment, prefix-6 increment.
-        decodeInt(b, 6);
+        final increment = decodeInt(b, 6);
+        if (increment <= 0 || increment > _dyn.insertCount - _knownReceivedCount) {
+          throw QpackError.decoderStreamError;
+        }
+        _knownReceivedCount += increment;
       }
-    }
+    }, maxPendingBytes: 16);
   }
 
   /// Encodes [headers] into [out] starting at offset 0, returning the
   /// number of bytes written. Dynamic-table entries already inserted
   /// via [insertLiteral] are referenced where they match.
-  int encode(List<H3Header> headers, Uint8List out) {
+  int encode(List<H3Header> headers, Uint8List out, {int streamId = 0}) {
     // Proactive dynamic-table insertion (RFC 9204 §2.2). For every
     // header that:
     //   * has no full match in the static table (static-covered pairs
@@ -171,8 +215,14 @@ class QpackEncoder {
     // can carry the right Required Insert Count.
     final reps = <_Rep>[];
     var maxAbsRefPlusOne = 0;
+    final alreadyBlocked = _outstandingSections[streamId]?.any(
+      (section) => section.requiredInsertCount > _knownReceivedCount) ?? false;
+    final referenceLimit = alreadyBlocked || blockedStreamCount < _maxBlockedStreams
+      ? _dyn.insertCount
+      : _knownReceivedCount;
     for (final h in headers) {
-      final dynFull = _dyn.findFullMatch(h.name, h.value);
+      final dynFull = _dyn.findFullMatch(h.name, h.value,
+        maxInsertCount: referenceLimit);
       if (dynFull != null) {
         reps.add(_Rep.dynIndexed(dynFull));
         if (dynFull + 1 > maxAbsRefPlusOne) maxAbsRefPlusOne = dynFull + 1;
@@ -188,7 +238,7 @@ class QpackEncoder {
         }
         continue;
       }
-      final dynName = _dyn.findNameMatch(h.name);
+      final dynName = _dyn.findNameMatch(h.name, maxInsertCount: referenceLimit);
       if (dynName != null) {
         reps.add(_Rep.dynLiteralName(dynName, h.value));
         if (dynName + 1 > maxAbsRefPlusOne) maxAbsRefPlusOne = dynName + 1;
@@ -203,7 +253,7 @@ class QpackEncoder {
       encodeInt(0, 0, 8, b);
       encodeInt(0, 0, 7, b);
     } else {
-      final maxEntries = _dyn.capacity ~/ 32;
+      final maxEntries = _dyn.maxAllowedCapacity ~/ 32;
       final encRic = maxEntries == 0
           ? 0
           : (maxAbsRefPlusOne % (2 * maxEntries)) + 1;
@@ -240,8 +290,24 @@ class QpackEncoder {
           break;
       }
     }
+    if (maxAbsRefPlusOne > 0) {
+      final references = <int>{
+        for (final representation in reps)
+          if (representation.kind == _RepKind.dynIndexed ||
+              representation.kind == _RepKind.dynLiteralName)
+            representation.index,
+      };
+      _outstandingSections.putIfAbsent(streamId, () => []).add(
+          _OutstandingSection(maxAbsRefPlusOne, references));
+    }
     return b.off;
   }
+}
+
+class _OutstandingSection {
+  final int requiredInsertCount;
+  final Set<int> references;
+  const _OutstandingSection(this.requiredInsertCount, this.references);
 }
 
 enum _RepKind {
@@ -346,19 +412,21 @@ _Representation _representationFromByte(int b) {
 
 class QpackDecoder {
   final _DynamicTable _dyn = _DynamicTable();
+  final _InstructionBuffer _encoderInstructions = _InstructionBuffer();
 
   /// Decoder-stream bytes (RFC 9204 §4.4) we owe the peer's encoder:
   /// Insert Count Increment frames acknowledging how many encoder-
   /// stream inserts we have processed since the last drain.
   final List<int> _decoderStream = <int>[];
   int _pendingIncrementAcks = 0;
+  int _knownReceivedCount = 0;
 
   QpackDecoder();
 
   /// Maximum number of dynamic-table entries our peer's encoder is
   /// permitted to reference. Derived from `capacity / 32` per
   /// RFC 9204 §3.2.2.
-  int get maxEntries => _dyn.capacity ~/ 32;
+  int get maxEntries => _dyn.maxAllowedCapacity ~/ 32;
 
   /// Total number of insertions our peer's encoder has performed since
   /// the start of the connection.
@@ -371,6 +439,14 @@ class QpackDecoder {
   /// its dynamic table to. Should match what we advertise via
   /// SETTINGS_QPACK_MAX_TABLE_CAPACITY.
   void setMaxCapacity(int v) => _dyn.maxAllowedCapacity = v;
+
+  void cancelStream(int streamId) {
+    if (_dyn.maxAllowedCapacity == 0) return;
+    final feedback = Uint8List(16);
+    final cursor = Octets.withSlice(feedback);
+    encodeInt(streamId, 0x40, 6, cursor);
+    _decoderStream.addAll(Uint8List.sublistView(feedback, 0, cursor.off));
+  }
 
   /// Drain pending decoder-stream bytes (Insert Count Increment et al.)
   /// the caller should write to the QPACK decoder unidi stream.
@@ -387,6 +463,7 @@ class QpackDecoder {
         _decoderStream.add(tmp[i]);
       }
       _pendingIncrementAcks = 0;
+      _knownReceivedCount = _dyn.insertCount;
     }
     final out = Uint8List.fromList(_decoderStream);
     _decoderStream.clear();
@@ -397,9 +474,7 @@ class QpackDecoder {
   /// to its QPACK encoder unidi stream. May insert into / resize the
   /// dynamic table.
   void control(Uint8List buf) {
-    if (buf.isEmpty) return;
-    final b = Octets.withSlice(Uint8List.fromList(buf));
-    while (b.cap > 0) {
+    _encoderInstructions.process(buf, (b) {
       final first = b.peekU8();
       if ((first & 0x80) != 0) {
         // 0b1Txxxxxx — Insert with Name Reference. T=1 static, T=0 dyn.
@@ -439,7 +514,7 @@ class QpackDecoder {
         final src = _dyn.lookupRelative(relIdx);
         _insertOrFail(src.name, src.value);
       }
-    }
+    }, maxPendingBytes: 4 * _dyn.maxAllowedCapacity + 32);
   }
 
   void _insertOrFail(Uint8List name, Uint8List value) {
@@ -451,7 +526,7 @@ class QpackDecoder {
 
   /// Decodes a QPACK header block into a list of headers. [maxSize] bounds
   /// the cumulative `name.length + value.length` across all headers.
-  List<H3Header> decode(Uint8List buf, int maxSize) {
+  List<H3Header> decode(Uint8List buf, int maxSize, {int? streamId}) {
     final b = Octets.withSlice(buf);
     final out = <H3Header>[];
     var left = maxSize;
@@ -471,6 +546,14 @@ class QpackDecoder {
     final base = negBase
         ? reqInsertCount - deltaBase - 1
         : reqInsertCount + deltaBase;
+    // RFC 9204 §4.5.1.2: Base cannot be negative.
+    if (base < 0) throw QpackError.decompressionFailed;
+    // §2.2.3: a reference must name an entry below the Required Insert
+    // Count (so a section with count 0 references no dynamic entry).
+    _DynEntry dyn(int absIdx) {
+      if (absIdx < 0 || absIdx >= reqInsertCount) throw QpackError.decompressionFailed;
+      return _dyn.lookupAbsolute(absIdx);
+    }
 
     while (b.cap > 0) {
       final first = b.peekU8();
@@ -486,8 +569,7 @@ class QpackDecoder {
             name = entry.$1;
             value = entry.$2;
           } else {
-            final absIdx = base - 1 - index;
-            final e = _dyn.lookupAbsolute(absIdx);
+            final e = dyn(base - 1 - index);
             name = e.name;
             value = e.value;
           }
@@ -497,7 +579,7 @@ class QpackDecoder {
 
         case _Representation.indexedWithPostBase:
           final index = decodeInt(b, 4);
-          final e = _dyn.lookupAbsolute(base + index);
+          final e = dyn(base + index);
           left = _shrinkLeft(left, e.name.length + e.value.length);
           out.add(H3Header(e.name, e.value));
           break;
@@ -523,8 +605,7 @@ class QpackDecoder {
           if (s) {
             name = _lookupStaticByIndex(nameIdx).$1;
           } else {
-            final absIdx = base - 1 - nameIdx;
-            name = _dyn.lookupAbsolute(absIdx).name;
+            name = dyn(base - 1 - nameIdx).name;
           }
           left = _shrinkLeft(left, name.length + value.length);
           out.add(H3Header(name, value));
@@ -535,13 +616,23 @@ class QpackDecoder {
           // post-base name index with an H flag at bit 3.
           final nameIdx = decodeInt(b, 3);
           final value = decodeStr(b);
-          final name = _dyn.lookupAbsolute(base + nameIdx).name;
+          final name = dyn(base + nameIdx).name;
           left = _shrinkLeft(left, name.length + value.length);
           out.add(H3Header(name, value));
           break;
       }
     }
 
+    if (reqInsertCount > 0 && streamId != null) {
+      final feedback = Uint8List(16);
+      final cursor = Octets.withSlice(feedback);
+      encodeInt(streamId, 0x80, 7, cursor);
+      _decoderStream.addAll(Uint8List.sublistView(feedback, 0, cursor.off));
+      if (reqInsertCount > _knownReceivedCount) {
+        _knownReceivedCount = reqInsertCount;
+        _pendingIncrementAcks = _dyn.insertCount - _knownReceivedCount;
+      }
+    }
     return out;
   }
 
@@ -555,7 +646,11 @@ class QpackDecoder {
     final maxValue = _dyn.insertCount + maxEntries;
     final maxWrapped = (maxValue ~/ fullRange) * fullRange;
     var ric = maxWrapped + enc - 1;
-    if (ric > maxValue) ric -= fullRange;
+    if (ric > maxValue) {
+      // §4.5.1.1: a value that wraps cannot be at or below FullRange.
+      if (ric <= fullRange) throw QpackError.decompressionFailed;
+      ric -= fullRange;
+    }
     if (ric == 0 || ric > _dyn.insertCount + maxEntries) {
       throw QpackError.decompressionFailed;
     }
@@ -599,7 +694,8 @@ class _DynamicTable {
   /// `_droppedCount + _entries.length`.
   int get insertCount => _droppedCount + _entries.length;
 
-  void setCapacity(int newCap) {
+  void setCapacity(int newCap, {bool Function(int)? canEvict}) {
+    if (!_canFit(0, newCap, canEvict)) throw QpackError.dynamicTableTooSmall;
     capacity = newCap;
     _evictToFit();
   }
@@ -607,12 +703,23 @@ class _DynamicTable {
   /// Insert a new entry at the head. Returns false if the entry alone
   /// would exceed the capacity (RFC 9204 §3.2.1: the encoder MUST NOT
   /// insert an entry that exceeds capacity).
-  bool insert(Uint8List name, Uint8List value) {
+  bool insert(Uint8List name, Uint8List value, {bool Function(int)? canEvict}) {
     final entry = _DynEntry(name, value);
-    if (entry.size > capacity) return false;
+    if (!_canFit(entry.size, capacity, canEvict)) return false;
     _entries.add(entry);
     _size += entry.size;
     _evictToFit();
+    return true;
+  }
+
+  bool _canFit(int additionalSize, int limit, bool Function(int)? canEvict) {
+    if (additionalSize > limit) return false;
+    var requiredSize = _size + additionalSize;
+    for (var index = 0; requiredSize > limit; index++) {
+      if (index >= _entries.length) return false;
+      if (canEvict != null && !canEvict(_droppedCount + index)) return false;
+      requiredSize -= _entries[index].size;
+    }
     return true;
   }
 
@@ -645,8 +752,9 @@ class _DynamicTable {
 
   /// Linear scan for an entry whose name and value both match. Returns
   /// the absolute index of the newest such entry, or null.
-  int? findFullMatch(Uint8List name, Uint8List value) {
+  int? findFullMatch(Uint8List name, Uint8List value, {int? maxInsertCount}) {
     for (var slot = _entries.length - 1; slot >= 0; slot--) {
+      if (maxInsertCount != null && _droppedCount + slot >= maxInsertCount) continue;
       final e = _entries[slot];
       if (_eq(e.name, name) && _eq(e.value, value)) {
         return _droppedCount + slot;
@@ -657,8 +765,9 @@ class _DynamicTable {
 
   /// Linear scan for an entry whose name matches. Returns the absolute
   /// index of the newest such entry, or null.
-  int? findNameMatch(Uint8List name) {
+  int? findNameMatch(Uint8List name, {int? maxInsertCount}) {
     for (var slot = _entries.length - 1; slot >= 0; slot--) {
+      if (maxInsertCount != null && _droppedCount + slot >= maxInsertCount) continue;
       if (_eq(_entries[slot].name, name)) return _droppedCount + slot;
     }
     return null;
@@ -679,6 +788,35 @@ class _DynamicTable {
   }
   final e = staticDecodeTable[idx];
   return (e.name, e.value);
+}
+
+class _InstructionBuffer {
+  Uint8List _pending = Uint8List(0);
+
+  void process(Uint8List chunk, void Function(Octets) decode,
+      {required int maxPendingBytes}) {
+    if (chunk.isEmpty) return;
+    final data = Uint8List(_pending.length + chunk.length)
+      ..setRange(0, _pending.length, _pending)
+      ..setRange(_pending.length, _pending.length + chunk.length, chunk);
+    _pending = Uint8List(0);
+    final cursor = Octets.withSlice(data);
+    while (cursor.cap > 0) {
+      final start = cursor.off;
+      try {
+        decode(cursor);
+      } on Object catch (error) {
+        if (error != QpackError.bufferTooShort && error is! BufferTooShortError) {
+          rethrow;
+        }
+        if (data.length - start > maxPendingBytes) {
+          throw QpackError.decompressionFailed;
+        }
+        _pending = Uint8List.fromList(Uint8List.sublistView(data, start));
+        return;
+      }
+    }
+  }
 }
 
 int _shrinkLeft(int left, int by) {

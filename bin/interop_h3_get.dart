@@ -77,7 +77,7 @@ Future<int> main(List<String> args) async {
       if (pkt == null) break;
       var wire = pkt;
       if (!firstFlightSent) {
-        final padded = Uint8List(1200);
+        final padded = Uint8List(pkt.length < 1200 ? 1200 : pkt.length);
         padded.setRange(0, pkt.length, pkt);
         wire = padded;
         firstFlightSent = true;

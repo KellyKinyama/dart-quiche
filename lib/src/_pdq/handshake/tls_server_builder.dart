@@ -12,12 +12,9 @@ import 'package:crypto/crypto.dart' as crypto;
 
 import '../cipher/ecdsa.dart';
 import '../cipher/cert_utils.dart';
-import '../cipher/fingerprint.dart';
 import '../cipher/hash.dart';
-import 'server_hello.dart';
-import '../debug_log.dart';
-import '../../local_limits.dart';
-
+import '../../transport_params.dart'
+  show defaultInitialMaxData, defaultInitialMaxStreamData;
 // import '../hash.dart';
 // import '../hkdf.dart';
 // import '../cipher/x25519.dart';
@@ -229,10 +226,10 @@ Uint8List buildQuicTransportParameters({
     // ----------------------------------------------------------
     // Flow control / stream limits
     // ----------------------------------------------------------
-    ..._tp(tpInitialMaxData, localInitialMaxData),
-    ..._tp(tpInitialMaxStreamDataBidiLocal, localInitialMaxStreamData),
-    ..._tp(tpInitialMaxStreamDataBidiRemote, localInitialMaxStreamData),
-    ..._tp(tpInitialMaxStreamDataUni, localInitialMaxStreamData),
+    ..._tp(tpInitialMaxData, defaultInitialMaxData),
+    ..._tp(tpInitialMaxStreamDataBidiLocal, defaultInitialMaxStreamData),
+    ..._tp(tpInitialMaxStreamDataBidiRemote, defaultInitialMaxStreamData),
+    ..._tp(tpInitialMaxStreamDataUni, defaultInitialMaxStreamData),
     // Modest initial stream grant; Connection.send() replenishes it via
     // MAX_STREAMS as the peer opens streams (one bidi stream per request).
     // MUST match Connection._initialLocalMaxStreams.
@@ -305,7 +302,6 @@ Uint8List buildEncryptedExtensions(List<BuiltExtension> extensions) {
 
 Uint8List buildCertificate(List<CertificateEntry> certificates) {
   final certList = BytesBuilder();
-  pdqLog("Certificates: $certificates");
 
   for (final c in certificates) {
     certList.add([
@@ -531,8 +527,8 @@ Uint8List buildServerCertificateVerify({
 // =============================================================
 
 ServerHandshakeArtifacts buildServerHandshakeArtifacts({
-  required Uint8List serverRandom,
-  required Uint8List serverPublicKey,
+  /// The ServerHello sent to the client (it is in the transcript).
+  required Uint8List serverHello,
   required EcdsaCert serverCert,
 
   /// Prefix up to and including ServerHello:
@@ -547,14 +543,6 @@ ServerHandshakeArtifacts buildServerHandshakeArtifacts({
   String alpnProtocol = alpnQuicEchoExample,
   bool requestClientCertificate = false,
 }) {
-  final sh = buildServerHello(
-    serverRandom: serverRandom,
-    publicKey: serverPublicKey,
-    sessionId: Uint8List(0),
-    cipherSuite: tlsAes128GcmSha256,
-    group: x25519Group,
-  );
-
   final ee = buildEncryptedExtensions([
     BuiltExtension(type: 0x0010, data: buildAlpnExt(alpnProtocol)),
     BuiltExtension(
@@ -577,13 +565,6 @@ ServerHandshakeArtifacts buildServerHandshakeArtifacts({
 
   final originalHash = createHash(serverCert.cert);
   final extractedHash = createHash(extractedCertDer);
-
-  pdqLog('Original cert hash : ${fingerprint(originalHash)}');
-
-  pdqLog(
-    'Server certificate DER SHA256: '
-    '${fingerprint(serverCert.cert)}',
-  );
 
   if (!_bytesEqual(originalHash, extractedHash)) {
     throw StateError(
@@ -608,7 +589,7 @@ ServerHandshakeArtifacts buildServerHandshakeArtifacts({
   );
 
   return ServerHandshakeArtifacts(
-    serverHello: sh,
+    serverHello: serverHello,
     encryptedExtensions: ee,
     certificateRequest: cr,
     certificate: cert,

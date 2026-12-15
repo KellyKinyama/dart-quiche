@@ -77,18 +77,18 @@ void main() {
     );
   });
 
-  test('dgramSend refuses payloads larger than peer cap - 1', () {
+  test('dgramSend limits the complete encoded frame to the peer cap', () {
     final c = Connection(
       localCid: Uint8List.fromList(List.filled(8, 1)),
       isServer: false,
       peerCid: Uint8List.fromList(List.filled(8, 2)),
     );
     c.applyPeerTransportParams(TransportParams(maxDatagramFrameSize: 16));
-    // payload of 15 fits (frame = 1 type byte + 15 payload = 16).
-    expect(c.dgramSend(Uint8List(15)), 15);
-    // 16 overshoots by one.
+    // One type byte and two length bytes leave 13 payload bytes.
+    expect(c.dgramSend(Uint8List(13)), 13);
+    // 14 overshoots by one.
     expect(
-      () => c.dgramSend(Uint8List(16)),
+      () => c.dgramSend(Uint8List(14)),
       throwsA(equals(QuicError.invalidFrame)),
     );
   });

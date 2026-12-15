@@ -66,16 +66,32 @@ class TlsServerDriver {
   /// parameter in EncryptedExtensions.
   final Uint8List originalDcid;
 
-  /// ALPN protocol the server advertises in EncryptedExtensions
-  /// (RFC 7301 §3.2). Defaults to `'h3'`. The server does not yet
-  /// negotiate against the client's offered list — it simply asserts
-  /// this string back to the peer. Use a non-`'h3'` value (e.g.
+  /// ALPN protocol the server supports when [alpns] is not given
+  /// (RFC 7301 §3.2). Defaults to `'h3'`. Use a non-`'h3'` value (e.g.
   /// `'xmpp-client'` per XEP-0467) for non-HTTP/3 deployments.
   final String alpn;
+
+  /// The server's ALPN protocols in preference order ([alpn] alone when
+  /// null). The first one the client also offers is selected; a client
+  /// that offers none of them fails with `no_application_protocol`.
+  final List<String>? alpns;
+
+  List<String> get _preference => alpns ?? [alpn];
 
   bool _processedCh = false;
   bool _sentFlight = false;
   bool _completedHandshake = false;
+  bool _failed = false;
+  String? _selectedAlpn;
+  // CRYPTO bytes received but not yet parsed, per epoch.
+  final BytesBuilder _initialIn = BytesBuilder();
+  final BytesBuilder _handshakeIn = BytesBuilder();
+
+  // A client's Certificate and CertificateVerify (mutual TLS), as received,
+  // its leaf, and whether its CertificateVerify checked out.
+  final BytesBuilder _clientAuth = BytesBuilder();
+  Uint8List? _clientLeaf;
+  bool _clientVerified = false;
   bool _zeroRttAccepted = false;
   Algorithm? _earlyAlg;
   Uint8List? _earlyClientTrafficSecret;
@@ -102,22 +118,25 @@ class TlsServerDriver {
   /// The client's certificate (DER), once verified.
   Uint8List? get peerCertificate => _peerCertificate;
   Uint8List? _peerCertificate;
-  final BytesBuilder _clientAccum = BytesBuilder(copy: false);
 
   TlsServerDriver({
     required this.conn,
     required this.serverCert,
     required this.originalDcid,
     this.alpn = 'h3',
+    this.alpns,
     TlsServerHandshake? tls,
     this.ticketStore,
     this.clientCertSha256,
   }) : tls = tls ?? TlsServerHandshake();
 
-  /// The negotiated ALPN once the server has staged its handshake
-  /// flight (EncryptedExtensions has been sent). Returns the configured
-  /// [alpn] string after [flightStaged] becomes true, otherwise null.
-  String? get negotiatedAlpn => _sentFlight ? alpn : null;
+  /// The ALPN protocol selected from the client's offer, once the server
+  /// has staged its handshake flight; otherwise null.
+  String? get negotiatedAlpn => _sentFlight ? _selectedAlpn : null;
+
+  /// True when the handshake was refused (no common ALPN protocol); the
+  /// connection has a CONNECTION_CLOSE queued.
+  bool get failed => _failed;
 
   /// True once the server has finished installing handshake-traffic +
   /// application-traffic keys.
@@ -139,16 +158,30 @@ class TlsServerDriver {
   bool poll() {
     var advanced = false;
 
-    if (!_processedCh) {
-      final recv = conn.spaces.crypto(Epoch.initial).cryptoStream.recv;
-      if (recv.ready()) {
-        final scratch = Uint8List(4096);
-        final (n, _) = recv.emit(scratch);
-        if (n > 0) {
-          final chBytes = Uint8List.fromList(
-            Uint8List.sublistView(scratch, 0, n),
-          );
-          final sh = tls.acceptClientHello(chBytes);
+    if (!_processedCh && !_failed) {
+      _drainCrypto(conn, Epoch.initial, _initialIn);
+      final chBytes = _takeHandshakeMessage(_initialIn);
+      if (chBytes != null) {
+        {
+          if (chBytes[0] != 0x01) {
+            throw StateError('expected ClientHello (type 0x01), got 0x${chBytes[0].toRadixString(16)}');
+          }
+          final sh = tls.acceptClientHello(Uint8List.fromList(chBytes));
+          // RFC 9001 §8.1 / RFC 7301 §3.2: pick the first protocol we
+          // prefer that the client offered; with none (or no ALPN
+          // extension at all) the handshake fails with
+          // no_application_protocol, before any ServerHello is sent.
+          final offered = tls.peerClientHello?.alpnProtocols ?? const <String>[];
+          final selected = _preference.where(offered.contains).firstOrNull;
+          if (selected == null) {
+            _failed = true;
+            conn.close(
+              errorCode: 0x0100 + 120, // CRYPTO_ERROR(no_application_protocol)
+              reason: Uint8List.fromList('no common ALPN; offered $offered'.codeUnits),
+            );
+            return true;
+          }
+          _selectedAlpn = selected;
 
           conn.spaces
               .crypto(Epoch.initial)
@@ -168,10 +201,9 @@ class TlsServerDriver {
           final transcriptAfterSh = HandshakeSecrets.transcriptHash(
             Uint8List.fromList([...tls.peerClientHelloBytes!, ...sh.bytes]),
           );
-          // Application secrets use a transcript that includes the
-          // server Finished; we don't have that yet, so seed with the
-          // SH transcript as a placeholder — they will be re-derived
-          // once Finished is built.
+          // Handshake secrets only: application secrets need the
+          // transcript through the server Finished (RFC 8446 §7.1) and are
+          // derived and installed once the flight is built below (D8).
           final s = HandshakeSecrets.derive(
             sharedSecret: shared,
             transcriptHashAfterServerHello: transcriptAfterSh,
@@ -179,9 +211,8 @@ class TlsServerDriver {
           );
           secrets = s;
           conn.spaces.installHandshakeKeys(s, isServer: true);
-          conn.spaces.installApplicationKeys(s, isServer: true);
-          // RFC 9001 §5.7: replay any Handshake / 1-RTT packets that
-          // arrived before we had keys.
+          // RFC 9001 §5.7: replay any Handshake packets that arrived
+          // before we had keys.
           conn.processBufferedPackets();
 
           // RFC 9000 §7.4: ingest the peer's quic_transport_parameters
@@ -206,7 +237,7 @@ class TlsServerDriver {
         serverCert: serverCert,
         originalDestinationCid: originalDcid,
         initialSourceCid: conn.localCid,
-        alpn: alpn,
+        alpn: _selectedAlpn!,
         requestClientCertificate: clientCertSha256 != null,
       );
       final flightThroughCv = Uint8List.fromList([
@@ -235,8 +266,8 @@ class TlsServerDriver {
         ...serverFinished,
       ]);
       // RFC 8446 §7.1: c_ap_traffic / s_ap_traffic use a transcript
-      // hash that INCLUDES server Finished. Re-derive and re-install
-      // application keys with the correct transcript.
+      // hash that INCLUDES server Finished; install application keys
+      // derived from it.
       final transcriptAfterServerFinished = HandshakeSecrets.transcriptHash(
         Uint8List.fromList([
           ...tls.peerClientHelloBytes!,
@@ -277,83 +308,94 @@ class TlsServerDriver {
     }
 
     if (_sentFlight && !_completedHandshake) {
-      final recv = conn.spaces.crypto(Epoch.handshake).cryptoStream.recv;
-      while (recv.ready()) {
-        final scratch = Uint8List(4096);
-        final (n, _) = recv.emit(scratch);
-        if (n == 0) break;
-        _clientAccum.add(
-          Uint8List.fromList(Uint8List.sublistView(scratch, 0, n)),
-        );
-      }
-      final pending = _clientAccum.toBytes();
-      final flightLen = _completeFlightLength(pending);
-      if (flightLen != null) {
-        final clientFlight = Uint8List.sublistView(pending, 0, flightLen);
-        _clientAccum.clear();
-        final msgs = _splitHandshakeMessages(clientFlight);
-        // Before Finished: the client's Certificate and CertificateVerify,
-        // when one was asked for (RFC 8446 §4.4).
-        final authLen = flightLen - (4 + msgs.last.body.length);
-        final clientAuth = Uint8List.sublistView(clientFlight, 0, authLen);
-        final transcriptPrefix = [
-          ...tls.peerClientHelloBytes!,
-          ..._shBytes!,
-          ..._flightBytes!,
-        ];
-        final pin = clientCertSha256;
-        if (pin != null) {
-          if (msgs.length != 3 ||
-              msgs[0].type != _hsCertificate ||
-              msgs[1].type != _hsCertificateVerify) {
+      _drainCrypto(conn, Epoch.handshake, _handshakeIn);
+      final transcriptPrefix = [
+        ...tls.peerClientHelloBytes!,
+        ..._shBytes!,
+        ..._flightBytes!,
+      ];
+      final pin = clientCertSha256;
+      Uint8List? msg;
+      while (!_completedHandshake &&
+          (msg = _takeHandshakeMessage(_handshakeIn)) != null) {
+        final m = msg!;
+        final type = m[0];
+        final body = Uint8List.sublistView(m, 4);
+        // Asked for one (RFC 8446 §4.4): the client's Certificate, then
+        // its CertificateVerify over the transcript through it, then
+        // Finished.
+        if (pin != null && type == _hsCertificate && _clientLeaf == null) {
+          // An empty certificate_list (RFC 8446 §4.4.2.4): it has none.
+          final ctx = body.isEmpty ? 0 : body[0];
+          if (body.length < 4 + ctx ||
+              (body[1 + ctx] | body[2 + ctx] | body[3 + ctx]) == 0) {
             throw StateError('client did not present a certificate');
           }
-          final leaf = _extractLeafCertDer(msgs[0].body);
+          final leaf = _extractLeafCertDer(body);
           final got = Uint8List.fromList(crypto.sha256.convert(leaf).bytes);
           if (!_constantTimeEq(got, pin)) {
             throw StateError('client certificate does not match the pin');
           }
+          _clientLeaf = leaf;
+          _clientAuth.add(m);
+          continue;
+        }
+        if (pin != null &&
+            type == _hsCertificateVerify &&
+            _clientLeaf != null &&
+            !_clientVerified) {
           _checkCertificateVerify(
-            leafDer: leaf,
-            cvBody: msgs[1].body,
+            leafDer: _clientLeaf!,
+            cvBody: body,
             transcriptHash: HandshakeSecrets.transcriptHash(
-              Uint8List.fromList([
-                ...transcriptPrefix,
-                ...Uint8List.sublistView(
-                  clientFlight,
-                  0,
-                  4 + msgs[0].body.length,
-                ),
-              ]),
+              Uint8List.fromList([...transcriptPrefix, ..._clientAuth.toBytes()]),
             ),
             context: 'TLS 1.3, client CertificateVerify',
           );
-          _peerCertificate = leaf;
-        } else if (msgs.length != 1) {
-          throw StateError('unexpected client handshake messages');
+          _clientVerified = true;
+          _clientAuth.add(m);
+          continue;
         }
-        {
-          final body = msgs.last.body;
-          if (msgs.last.type != 0x14) {
-            throw StateError('expected client Finished (type 0x14)');
-          }
-          final received = FinishedMessage.parse(
-            QuicBuffer(data: Uint8List.fromList(body)),
-          ).verifyData;
-          final transcriptAfterCV = HandshakeSecrets.transcriptHash(
-            Uint8List.fromList([...transcriptPrefix, ...clientAuth]),
-          );
-          final expected = secrets!.finishedVerifyData(
-            trafficSecret: secrets!.cHandshakeTraffic,
-            transcriptHash: transcriptAfterCV,
-          );
-          if (!_constantTimeEq(received, expected)) {
-            throw StateError('client Finished verify_data mismatch');
-          }
-          conn.discardEpoch(Epoch.initial);
-          _completedHandshake = true;
-          advanced = true;
+        if (type != 0x14) {
+          throw StateError('unexpected client handshake message (type $type)');
         }
+        if (pin != null && !_clientVerified) {
+          throw StateError('client did not present a certificate');
+        }
+        final received = FinishedMessage.parse(
+          QuicBuffer(data: Uint8List.fromList(body)),
+        ).verifyData;
+        final transcriptAfterCV = HandshakeSecrets.transcriptHash(
+          Uint8List.fromList([...transcriptPrefix, ..._clientAuth.toBytes()]),
+        );
+        final expected = secrets!.finishedVerifyData(
+          trafficSecret: secrets!.cHandshakeTraffic,
+          transcriptHash: transcriptAfterCV,
+        );
+        if (!_constantTimeEq(received, expected)) {
+          throw StateError('client Finished verify_data mismatch');
+        }
+        _peerCertificate = _clientLeaf;
+        // The server's handshake is confirmed on completion (RFC 9001
+        // §4.1.2); Initial and Handshake keys go per §4.9.
+        conn.confirmHandshake();
+        _completedHandshake = true;
+        advanced = true;
+      }
+    }
+
+    // RFC 9001 §6: KeyUpdate is forbidden in QUIC, and a client sends no
+    // other post-handshake message, so any 1-RTT CRYPTO data is an
+    // unexpected_message connection error.
+    if (_completedHandshake && !_failed) {
+      final recv = conn.spaces.crypto(Epoch.application).cryptoStream.recv;
+      if (recv.ready()) {
+        _failed = true;
+        conn.close(
+          errorCode: 0x0100 + 10, // CRYPTO_ERROR(unexpected_message)
+          reason: Uint8List.fromList('post-handshake TLS message from client'.codeUnits),
+        );
+        return true;
       }
     }
 
@@ -525,6 +567,7 @@ class TlsClientDriver {
   final BytesBuilder _initialAccum = BytesBuilder(copy: false);
   final BytesBuilder _handshakeAccum = BytesBuilder(copy: false);
   final BytesBuilder _applicationAccum = BytesBuilder(copy: false);
+  bool _postHandshakeFailed = false;
 
   /// Optional resumption bundle. When provided, [start] stages a
   /// ClientHello that carries the corresponding `pre_shared_key`
@@ -693,10 +736,11 @@ class TlsClientDriver {
             alg: negotiatedAlg,
           );
           secrets = s;
+          // Handshake keys only: 1-RTT keys are derived from the
+          // transcript through the server Finished, once it arrives (D8).
           conn.spaces.installHandshakeKeys(s, isServer: false);
-          conn.spaces.installApplicationKeys(s, isServer: false);
-          // RFC 9001 §5.7: replay any Handshake / 1-RTT packets that
-          // were stashed because they outran our key install.
+          // RFC 9001 §5.7: replay any Handshake packets that were
+          // stashed because they outran our key install.
           conn.processBufferedPackets();
 
           _shBytes = shBytes;
@@ -835,10 +879,8 @@ class TlsClientDriver {
             Uint8List.fromList([..._chBytes!, ..._shBytes!, ...flightBytes]),
             alg: _negotiatedAlg!,
           );
-          // RFC 8446 §7.1: re-derive app secrets with the transcript
-          // hash that INCLUDES server Finished, then re-install 1-RTT
-          // keys. (The post-SH placeholder install used a wrong
-          // transcript and would yield mismatched keys / HP mask.)
+          // RFC 8446 §7.1: derive app secrets with the transcript hash
+          // that INCLUDES server Finished, then install 1-RTT keys.
           final transcriptAfterShOnly = HandshakeSecrets.transcriptHash(
             Uint8List.fromList([..._chBytes!, ..._shBytes!]),
             alg: _negotiatedAlg!,
@@ -933,11 +975,10 @@ class TlsClientDriver {
       }
     }
 
-    // Post-handshake: drain any application-epoch CRYPTO stream bytes
-    // (currently only TLS 1.3 NewSessionTicket = 0x04 is recognised).
-    // Unknown handshake types are skipped, not errored, so a future
-    // KeyUpdate (0x18) or post-handshake auth wouldn't break us.
-    if (_completedHandshake) {
+    // Post-handshake: drain any application-epoch CRYPTO stream bytes.
+    // RFC 9001 §6: a server may send only NewSessionTicket (0x04); a
+    // KeyUpdate (0x18) or anything else is an unexpected_message error.
+    if (_completedHandshake && !_postHandshakeFailed) {
       _drainRecvInto(Epoch.application, _applicationAccum);
       if (_applicationAccum.isNotEmpty) {
         final buf = _applicationAccum.toBytes();
@@ -947,6 +988,15 @@ class TlsClientDriver {
           final len = (buf[off + 1] << 16) | (buf[off + 2] << 8) | buf[off + 3];
           if (off + 4 + len > buf.length) break;
           final bodyEnd = off + 4 + len;
+          if (type != 0x04) {
+            _postHandshakeFailed = true;
+            conn.close(
+              errorCode: 0x0100 + 10, // CRYPTO_ERROR(unexpected_message)
+              reason: Uint8List.fromList('unexpected post-handshake TLS message $type'.codeUnits),
+            );
+            _applicationAccum.clear();
+            return true;
+          }
           if (type == 0x04) {
             try {
               _receivedTickets.add(
@@ -987,6 +1037,39 @@ class TlsClientDriver {
       accum.add(Uint8List.sublistView(scratch, 0, n));
     }
   }
+}
+
+/// Largest handshake message the server accepts (a ClientHello with
+/// post-quantum key shares is about 1.5 KiB; this leaves room for large
+/// PSK and extension lists while bounding what a peer can make us buffer).
+const int _maxHandshakeMessage = 64 * 1024;
+
+/// Moves every contiguous CRYPTO byte received in [epoch] into [into].
+void _drainCrypto(Connection conn, Epoch epoch, BytesBuilder into) {
+  final recv = conn.spaces.crypto(epoch).cryptoStream.recv;
+  final scratch = Uint8List(16384);
+  while (recv.ready()) {
+    final (n, _) = recv.emit(scratch);
+    if (n == 0) break;
+    into.add(Uint8List.sublistView(scratch, 0, n));
+  }
+}
+
+/// Removes and returns the first complete handshake message (header and
+/// body, RFC 8446 §4) buffered in [buf], or null while it is still
+/// incomplete: a message can span several CRYPTO frames and packets (a
+/// ClientHello with an X25519MLKEM768 share does not fit in one Initial).
+Uint8List? _takeHandshakeMessage(BytesBuilder buf) {
+  if (buf.length < 4) return null;
+  final bytes = buf.toBytes();
+  final len = (bytes[1] << 16) | (bytes[2] << 8) | bytes[3];
+  if (len > _maxHandshakeMessage) {
+    throw StateError('TLS handshake message of $len bytes exceeds $_maxHandshakeMessage');
+  }
+  if (bytes.length < 4 + len) return null;
+  buf.clear();
+  if (bytes.length > 4 + len) buf.add(Uint8List.sublistView(bytes, 4 + len));
+  return Uint8List.sublistView(bytes, 0, 4 + len);
 }
 
 /// Walks a TLS-message-concatenated buffer ([bytes]) and returns one

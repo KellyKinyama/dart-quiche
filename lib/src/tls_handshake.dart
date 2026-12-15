@@ -12,7 +12,6 @@
 // Finished is left to callers that want to drive the schedule with
 // `HandshakeSecrets` from `handshake_keys.dart`.
 
-import 'dart:math' as math;
 import 'dart:typed_data';
 
 import 'package:dart_quiche/src/_pdq/cipher/cert_utils.dart' show EcdsaCert;
@@ -195,15 +194,13 @@ class TlsServerHandshake {
 
   /// Builds the Handshake-epoch CRYPTO flight (EncryptedExtensions,
   /// Certificate, CertificateVerify) given a server certificate and the
-  /// QUIC connection ids. Must be called after [acceptClientHello].
-  ///
-  /// [serverRandom] defaults to a fresh 32-byte secure random value.
+  /// QUIC connection ids. Must be called after [acceptClientHello]; the
+  /// artifacts carry the ServerHello that was built there.
   ServerHandshakeArtifacts buildHandshakeFlight({
     required EcdsaCert serverCert,
     required Uint8List originalDestinationCid,
     required Uint8List initialSourceCid,
     String alpn = alpnH3,
-    Uint8List? serverRandom,
     bool requestClientCertificate = false,
   }) {
     final ch = peerClientHello;
@@ -218,14 +215,8 @@ class TlsServerHandshake {
 
     final transcriptPrefix = Uint8List.fromList([...chBytes, ...sh.bytes]);
 
-    final rnd = math.Random.secure();
-    final sr =
-        serverRandom ??
-        Uint8List.fromList(List.generate(32, (_) => rnd.nextInt(256)));
-
     final artifacts = buildServerHandshakeArtifacts(
-      serverRandom: sr,
-      serverPublicKey: keyPair.publicKeyBytes,
+      serverHello: sh.bytes,
       serverCert: serverCert,
       transcriptPrefixBeforeCertVerify: transcriptPrefix,
       originalDestinationConnectionId: originalDestinationCid,

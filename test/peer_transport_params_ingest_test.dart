@@ -146,8 +146,8 @@ void main() {
     // that *would* shrink — except shrink is ignored, so instead we
     // exploit the post-handshake value (1 MiB) and stuff more bytes
     // than that across multiple streams.
-    // Flow control alone: no ACKs come back to open the congestion window.
-    final c = h.client..enforceCongestionWindow = false;
+    final c = h.client;
+    c.recovery.congestion.congestionWindow = tpInitialMaxData * 4;
     // Open 8 client-bidi streams and write 1<<18 bytes each = 2 MiB
     // total of stream-credit room. The conn credit (peerMaxData) is
     // 1 MiB, so only 1 MiB worth of payload should ever leave.

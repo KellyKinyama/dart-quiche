@@ -5,8 +5,7 @@
 // import 'package:basic_utils/basic_utils.dart';
 // import 'package:dart_quiche/src/_pdq/cipher/hash.dart';
 
-// import 'fingerprint.dart';
-
+// 
 // // Helper to decode PEM to DER (your existing function)
 // Uint8List decodePemToDer(String pem) {
 //   var startsWith = [
@@ -165,9 +164,7 @@ import 'package:pointycastle/asn1.dart';
 import 'package:pointycastle/export.dart' as pc;
 
 import 'ecdsa.dart';
-import 'fingerprint.dart';
 import 'hash.dart';
-import '../debug_log.dart';
 
 /// ------------------------------------------------------------
 /// Decode PEM -> DER
@@ -232,12 +229,6 @@ EcdsaCert generateSelfSignedCertificate() {
   final privKey = pair.privateKey as ECPrivateKey;
   final pubKey = pair.publicKey as ECPublicKey;
 
-  final privateKeyPem = CryptoUtils.encodeEcPrivateKeyToPem(privKey);
-  pdqLog("Private Key PEM:\n$privateKeyPem\n");
-
-  final publicKeyPem = CryptoUtils.encodeEcPublicKeyToPem(pubKey);
-  pdqLog("Public Key PEM:\n$publicKeyPem\n");
-
   final certPem = _generateSelfSignedCertificatePemEcdsa(
     privateKey: privKey,
     publicKey: pubKey,
@@ -247,13 +238,11 @@ EcdsaCert generateSelfSignedCertificate() {
   );
 
   final certDer = decodePemToDer(certPem);
-  pdqLog("Certificate PEM: $certPem");
 
   final rawPublicKey = _encodeECPublicKeyToRaw(pubKey);
   final rawPrivateKey = encodeECPrivateKeyToRaw(privKey);
 
   final fingerPrint = createHash(certDer);
-  pdqLog("Certificate finger print: ${fingerprint(fingerPrint)}");
 
   return EcdsaCert(
     privateKey: rawPrivateKey,
@@ -612,8 +601,6 @@ Uint8List _encodeECPublicKeyToRaw(ECPublicKey publicKey) {
   final paddedX = bigIntToUint8List(publicKey.Q!.x!.toBigInteger()!);
   final paddedY = bigIntToUint8List(publicKey.Q!.y!.toBigInteger()!);
 
-  pdqLog("Padded X length: ${paddedX.length}");
-  pdqLog("Padded Y length: ${paddedY.length}");
 
   return Uint8List.fromList([0x04, ...paddedX, ...paddedY]);
 }
@@ -685,7 +672,6 @@ EcdsaCert loadEcdsaCertFromPemStrings({
 
   final fingerPrint = createHash(certDer);
 
-  pdqLog("Loaded certificate fingerprint: ${fingerprint(fingerPrint)}");
 
   return EcdsaCert(
     privateKey: rawPrivateKey,

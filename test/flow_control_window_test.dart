@@ -7,7 +7,6 @@
 import 'dart:typed_data';
 
 import 'package:dart_quiche/dart_quiche.dart';
-import 'package:dart_quiche/src/local_limits.dart';
 import 'package:test/test.dart';
 
 Uint8List _id(int b) => Uint8List.fromList(List.filled(8, b));
@@ -114,7 +113,7 @@ int _transfer(
 void main() {
   test('a stream carries more than its initial window', () {
     final (client, server, pump) = _pair();
-    const total = localInitialMaxStreamData * 4;
+    const total = defaultInitialMaxStreamData * 4;
     expect(_transfer(client, server, pump, 2, total), total);
   });
 
@@ -122,15 +121,15 @@ void main() {
     final (client, server, pump) = _pair();
     var read = 0;
     for (var i = 0; i < 3; i++) {
-      read += _transfer(client, server, pump, 2 + 4 * i, localInitialMaxData);
+      read += _transfer(client, server, pump, 2 + 4 * i, defaultInitialMaxData);
     }
-    expect(read, 3 * localInitialMaxData);
+    expect(read, 3 * defaultInitialMaxData);
   });
 
   test('credit still arrives when the packets granting it are lost', () {
     var n = 0;
     final (client, server, pump) = _pair(dropToClient: () => ++n % 3 == 0);
-    const total = localInitialMaxStreamData * 4;
+    const total = defaultInitialMaxStreamData * 4;
     expect(_transfer(client, server, pump, 2, total), total);
     expect(n, greaterThan(10));
   });

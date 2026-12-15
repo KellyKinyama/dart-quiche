@@ -79,22 +79,25 @@ void main() {
     final s2cInitial = serverConn.send(Epoch.initial)!;
     final s2cHandshake = serverConn.send(Epoch.handshake)!;
 
-    // 4) Client receives Initial → poll phase 1 installs HS+App keys.
+    // 4) Client receives Initial → poll phase 1 installs Handshake keys;
+    //    1-RTT keys wait for the server Finished (RFC 8446 §7.1).
     clientConn.recv(s2cInitial);
     expect(clientDriver.keysInstalled, isFalse);
     expect(clientDriver.poll(), isTrue);
     expect(clientDriver.keysInstalled, isTrue);
     expect(clientConn.spaces.crypto(Epoch.handshake).cryptoOpen, isNotNull);
     expect(clientConn.spaces.crypto(Epoch.handshake).cryptoSeal, isNotNull);
-    expect(clientConn.spaces.crypto(Epoch.application).cryptoOpen, isNotNull);
-    expect(clientConn.spaces.crypto(Epoch.application).cryptoSeal, isNotNull);
+    expect(clientConn.spaces.crypto(Epoch.application).cryptoOpen, isNull);
+    expect(clientConn.spaces.crypto(Epoch.application).cryptoSeal, isNull);
 
-    // 5) Client receives Handshake → poll phase 2 stages Finished and
-    //    drops Initial keys.
+    // 5) Client receives Handshake → poll phase 2 installs 1-RTT keys,
+    //    stages Finished and drops Initial keys.
     clientConn.recv(s2cHandshake);
     expect(clientDriver.finishedStaged, isFalse);
     expect(clientDriver.handshakeComplete, isFalse);
     expect(clientDriver.poll(), isTrue);
+    expect(clientConn.spaces.crypto(Epoch.application).cryptoOpen, isNotNull);
+    expect(clientConn.spaces.crypto(Epoch.application).cryptoSeal, isNotNull);
     expect(clientDriver.finishedStaged, isTrue);
     expect(clientDriver.handshakeComplete, isTrue);
     expect(

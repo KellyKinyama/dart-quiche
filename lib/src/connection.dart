@@ -11,24 +11,28 @@
 // driving (TLS handshake, application STREAM data) will flow once the
 // remaining wiring lands. It does not yet build outbound packets.
 
-import 'local_limits.dart';
+import 'clock.dart';
 import 'dart:typed_data';
 import 'dart:math';
 
 import 'config.dart' show kMaxAmplificationFactor;
 import 'crypto.dart';
+import 'crypto_context.dart' show CryptoContext;
 import 'error.dart';
 import 'flowcontrol.dart';
 import 'frame.dart';
 import 'handshake_keys.dart';
 import 'legacy_recovery.dart';
 import 'octets.dart';
+import 'path.dart' show minClientInitialLen;
 import 'packet.dart';
 import 'packet_type.dart';
+import 'pkt_num_space.dart' show PktNumSpace;
 import 'pkt_num_space_map.dart';
 import 'pmtud.dart';
 import 'pacer.dart';
 import 'range_buf.dart';
+import 'ranges.dart';
 import 'recovery_config.dart';
 import 'sent.dart';
 import 'stream.dart';
@@ -102,39 +106,33 @@ class Connection {
   Uint8List? peerCid;
 
   /// Application streams keyed by stream id. Created lazily on first
-  /// touch from either direction — stream-limit enforcement, MAX_STREAMS
-  /// negotiation, and priority scheduling are deliberately out of scope
-  /// for this minimal cut.
+  /// touch from either direction. Completed stream sequence ranges are kept
+  /// separately so late frames cannot recreate collected streams.
   final Map<int, Stream> _streams = {};
+  final Map<int, RangeSet> _collectedStreamSequences = {};
 
-  /// Round-robin cursor over flushable application streams. `send()`
-  /// starts its scan from this index so consecutive packets give each
-  /// stream a fair turn at the wire instead of starving non-first
-  /// streams (RFC 9000 §2.3 fairness guidance).
-  int _streamRrCursor = 0;
+  /// The last incremental stream served in each urgency group; the next
+  /// packet starts after it, so peers rotate within a group (RFC 9218).
+  final Map<int, int> _streamRrCursors = {};
 
   /// Largest connection-level send credit the peer has granted via
-  /// MAX_DATA. Currently informational — we do not yet enforce a
-  /// connection-level send-window cap.
+  /// MAX_DATA; stream emission is bounded by the remaining unique-offset
+  /// credit under this value.
   int _peerMaxData = 0;
 
-  /// Total payload bytes ever emitted in STREAM frames toward the
-  /// peer. Used to enforce the connection-level flow-control limit
-  /// (`initial_max_data` + subsequent MAX_DATA frames), per
-  /// RFC 9000 §4.1. Counted at emit time; retransmitted offsets are
-  /// re-counted but the per-stream flow-control prevents unbounded
-  /// growth from that path.
+  /// Sum of each stream's highest sent offset; retransmissions reuse credit.
   int _sentTotal = 0;
+  final Map<int, int> _sentStreamHighOffsets = {};
 
-  /// Connection-level receive flow control (RFC 9000 §4.1). Tracks
-  /// total bytes the application has drained off all streams and
-  /// triggers a MAX_DATA frame once the remaining window drops below
-  /// half. Defaults to 16 MiB which matches `_appStreamMaxData`.
-  final FlowControl _localFc = FlowControl(
-    maxData: localInitialMaxData,
-    window: localInitialMaxData,
-    maxWindow: localMaxWindow,
-  );
+  /// Bytes charged against connection receive credit by per-stream high offsets.
+  int _receivedTotal = 0;
+
+  final int _localInitialMaxStreamDataBidiLocal;
+  final int _localInitialMaxStreamDataBidiRemote;
+  final int _localInitialMaxStreamDataUni;
+
+  /// Connection-level receive credit and MAX_DATA replenishment state.
+  final FlowControl _localFc;
 
   /// Pending CONNECTION_CLOSE / CONNECTION_CLOSE-app frame queued by
   /// [close]. RFC 9000 §10.2: while in the closing state we emit a
@@ -153,6 +151,12 @@ class Connection {
   /// HANDSHAKE_DONE frame.
   bool _handshakeConfirmed = false;
 
+  /// Packet-number spaces whose keys have been discarded (RFC 9001 §4.9).
+  final Set<Epoch> _discardedEpochs = {};
+
+  /// Server-side: handshake confirmed; Handshake keys go once no ACK is owed.
+  bool _handshakeDiscardPending = false;
+
   /// Client-side: true while the application-epoch Seal currently
   /// installed is the 0-RTT (early-data) Seal rather than the
   /// post-handshake 1-RTT Seal. While set, `send(Epoch.application)`
@@ -166,6 +170,8 @@ class Connection {
   /// (RFC 9000 §7.2). Subsequent long-header packets with a different
   /// SCID must be ignored, not adopt.
   bool _serverScidLocked = false;
+  Uint8List? _peerFirstInitialScid;
+  bool _serverHandshakeComplete = false;
 
   /// FIFO of RESET_STREAM / STOP_SENDING frames the application has
   /// queued via [streamReset] / [streamStopSending] but that have not
@@ -209,8 +215,8 @@ class Connection {
 
   /// Largest cumulative count of bidi/uni streams the peer has
   /// allowed us to open (RFC 9000 §4.6). Updated by inbound
-  /// MAX_STREAMS_BIDI / MAX_STREAMS_UNI frames. Currently
-  /// informational — [streamSend] does not yet enforce these caps.
+  /// MAX_STREAMS_BIDI / MAX_STREAMS_UNI frames and enforced when opening
+  /// local streams after peer transport limits are known.
   int _peerMaxStreamsBidi = 0;
   int _peerMaxStreamsUni = 0;
 
@@ -228,12 +234,23 @@ class Connection {
   /// `max((id >> 2) + 1)` over peer-initiated streams of each type.
   int _peerBidiOpened = 0;
   int _peerUniOpened = 0;
+  bool _peerStreamLimitsReceived = false;
+
+  /// The peer's ack_delay_exponent (RFC 9000 §18.2; 3 until known).
+  int _peerAckDelayExponent = 3;
+
+  /// Peer-initiated streams of each type that have closed and been
+  /// collected: each one frees a slot, so the peer may have at most
+  /// [_initialLocalMaxStreams] streams of a type open at once (RFC 9000
+  /// §4.6), however many it opens over the connection's life.
+  int _peerBidiClosed = 0;
+  int _peerUniClosed = 0;
 
   /// Initial per-type stream grant (kept in lock-step with the handshake
-  /// transport parameters) and the headroom/step used to replenish it.
+  /// transport parameters), and how many freed slots are batched into one
+  /// MAX_STREAMS frame.
   static const int _initialLocalMaxStreams = 128;
-  static const int _streamCreditLowWater = 32;
-  static const int _streamCreditStep = 128;
+  static const int _streamCreditBatch = 32;
 
   /// Per-stream send credit initialised from the peer's
   /// `initial_max_stream_data_*` transport parameters (RFC 9000 §18.2).
@@ -434,11 +451,23 @@ class Connection {
     Pmtud? pmtud,
     Pacer? pacer,
     int maxSendUdpPayload = 1500,
+    int initialMaxData = defaultInitialMaxData,
+    int initialMaxStreamDataBidiLocal = defaultInitialMaxStreamData,
+    int initialMaxStreamDataBidiRemote = defaultInitialMaxStreamData,
+    int initialMaxStreamDataUni = defaultInitialMaxStreamData,
     this.discoverPmtu = false,
     this.tokenIssuer,
     Uint8List? initialToken,
     this.qlog,
-  }) : spaces = spaces ?? PktNumSpaceMap(),
+  }) : _localInitialMaxStreamDataBidiLocal = initialMaxStreamDataBidiLocal,
+       _localInitialMaxStreamDataBidiRemote = initialMaxStreamDataBidiRemote,
+       _localInitialMaxStreamDataUni = initialMaxStreamDataUni,
+       _localFc = FlowControl(
+               maxData: initialMaxData,
+               window: initialMaxData,
+               maxWindow: _appStreamMaxData,
+             ),
+             spaces = spaces ?? PktNumSpaceMap(),
        recovery = recovery ?? LegacyRecovery.fromConfig(const RecoveryConfig()),
        pmtud = pmtud ?? Pmtud(maxSendUdpPayload),
        pacer = pacer ?? Pacer(),
@@ -635,9 +664,46 @@ class Connection {
     final appKeys = spaces.crypto(Epoch.application).hasKeys();
     return HandshakeStatus(
       hasHandshakeKeys: hsKeys,
-      peerVerifiedAddress: hsKeys,
+      // Discarding Handshake keys does not un-validate the address.
+      peerVerifiedAddress: hsKeys || _discardedEpochs.contains(Epoch.handshake),
       completed: appKeys,
     );
+  }
+
+  /// Discards the keys and recovery state of [epoch] (RFC 9001 §4.9,
+  /// RFC 9002 §6.4). Its unacknowledged packets leave bytes in flight and
+  /// stop arming PTO, and later packets for it are dropped. Idempotent.
+  void discardEpoch(Epoch epoch) {
+    if (epoch == Epoch.application || !_discardedEpochs.add(epoch)) return;
+    spaces.dropEpochState(epoch);
+    _undecryptable[epoch]?.clear();
+    recovery.onPktNumSpaceDiscarded(
+      epoch: epoch,
+      handshakeStatus: _handshakeStatus(),
+      now: quicNow(),
+    );
+  }
+
+  /// True once [discardEpoch] has run for [epoch].
+  bool isEpochDiscarded(Epoch epoch) => _discardedEpochs.contains(epoch);
+
+  /// Server-side: the handshake is complete and therefore confirmed (RFC
+  /// 9001 §4.1.2). Initial keys go now; Handshake keys go (§4.9.2) as soon
+  /// as the ACK for the client's Finished has been sent.
+  void confirmHandshake() {
+    discardEpoch(Epoch.initial);
+    _handshakeDiscardPending = true;
+    _maybeDiscardHandshake();
+    _serverHandshakeComplete = true;
+    // 1-RTT packets held back until now (RFC 9001 §5.7).
+    processBufferedPackets();
+  }
+
+  void _maybeDiscardHandshake() {
+    if (!_handshakeDiscardPending) return;
+    if (spaces.spaces(Epoch.handshake).ackElicited) return;
+    _handshakeDiscardPending = false;
+    discardEpoch(Epoch.handshake);
   }
 
   /// Demultiplex, decrypt, and frame-out a single received QUIC packet.
@@ -682,6 +748,17 @@ class Connection {
     }
 
     final epoch = _epochFor(hdr.ty);
+    if (_discardedEpochs.contains(epoch)) throw QuicError.done;
+    // RFC 9001 §5.7: a server MUST NOT process 1-RTT packets before the
+    // handshake completes (the client Finished is verified): until then
+    // it has no proof the client saw the same handshake. They usually
+    // arrive coalesced with that Finished, so hold them (bounded) and
+    // replay them in confirmHandshake() rather than drop them.
+    if (isServer && !isLong && _peerFirstInitialScid != null && !_serverHandshakeComplete) {
+      final held = _undecryptable[Epoch.application]!;
+      if (held.length < _undecryptableMaxPerEpoch) held.add(Uint8List.fromList(buf));
+      throw QuicError.done;
+    }
     final cc = spaces.crypto(epoch);
     final open = cc.cryptoOpen;
     if (open == null) {
@@ -779,11 +856,11 @@ class Connection {
     space.recvPktNum.insert(fullPn);
     if (fullPn > space.largestRxPktNum) {
       space.largestRxPktNum = fullPn;
-      space.largestRxPktTime = DateTime.now();
+      space.largestRxPktTime = quicNow();
     }
     space.recvPktNeedAck.insert(fullPn, fullPn + 1);
     // Successful decrypt resets the idle timer (RFC 9000 §10.1.2).
-    _lastActivity = DateTime.now();
+    _lastActivity = quicNow();
 
     if (qlog != null) {
       qlog!.emit(
@@ -806,6 +883,12 @@ class Connection {
       _addressValidated = true;
     }
 
+    // The Source Connection ID of the peer's first Initial, checked
+    // against its initial_source_connection_id (RFC 9000 §7.3).
+    if (hdr.ty == PacketType.initial && _peerFirstInitialScid == null) {
+      _peerFirstInitialScid = Uint8List.fromList(hdr.scid.bytes);
+    }
+
     // RFC 9000 §7.2: a client MUST adopt the Source Connection ID of
     // the first valid Initial it receives as the Destination Connection
     // ID for all subsequent packets. Without this, short-header (1-RTT)
@@ -821,6 +904,45 @@ class Connection {
     }
 
     final fr = Octets.withSlice(plaintext);
+    try {
+      _processFrames(fr, hdr, epoch, space, cc);
+    } on QuicError catch (e) {
+      // A peer's protocol violation closes the connection with the
+      // matching transport error (RFC 9000 §20.1); the error still
+      // reaches the caller, as before.
+      final code = _transportErrorCode(e);
+      if (code != null) close(errorCode: code);
+      rethrow;
+    }
+
+    return ConnectionRecvInfo(
+      epoch: epoch,
+      packetType: hdr.ty,
+      pktNum: fullPn,
+      bytesRead: buf.length,
+      sourceCid: hdr.ty == PacketType.short ? null : hdr.scid,
+    );
+  }
+
+  /// The RFC 9000 §20.1 transport error code for a protocol violation
+  /// found while processing a peer's frames; null for errors that are not
+  /// the peer's fault (or are handled elsewhere).
+  static int? _transportErrorCode(QuicError e) => switch (e.code) {
+        'FlowControl' => 0x03, // FLOW_CONTROL_ERROR
+        'StreamLimit' => 0x04, // STREAM_LIMIT_ERROR
+        'InvalidStreamState' => 0x05, // STREAM_STATE_ERROR
+        'FinalSize' => 0x06, // FINAL_SIZE_ERROR
+        'InvalidFrame' || 'BufferTooShort' || 'InvalidVarint' => 0x07, // FRAME_ENCODING_ERROR
+        'InvalidTransportParam' => 0x08, // TRANSPORT_PARAMETER_ERROR
+        'IdLimit' => 0x09, // CONNECTION_ID_LIMIT_ERROR
+        'InvalidPacket' || 'InvalidState' => 0x0a, // PROTOCOL_VIOLATION
+        _ => null,
+      };
+
+  void _processFrames(Octets fr, Header hdr, Epoch epoch, PktNumSpace space, CryptoContext cc) {
+    // RFC 9000 §17.2/§17.3.1: reserved bits must be zero; §12.4: a packet
+    // must contain at least one frame. Both are PROTOCOL_VIOLATION.
+    if (hdr.reservedBits != 0 || fr.cap == 0) throw QuicError.invalidPacket;
     while (fr.cap > 0) {
       final frame = Frame.fromBytes(fr, hdr.ty);
       if (_isAckEliciting(frame)) {
@@ -829,30 +951,66 @@ class Connection {
       if (frame is CryptoFrame) {
         cc.cryptoStream.recv.write(frame.data);
       } else if (frame is StreamFrame) {
-        _getOrCreateStream(frame.streamId).recv.write(frame.data);
+        _checkPeerStreamFrame(frame.streamId, peerSends: true);
+        if (_isCollectedStream(frame.streamId)) continue;
+        final stream = _getOrCreateStream(frame.streamId);
+        final oldMax = stream.recv.maxOff;
+        if (frame.data.maxOff > stream.recv.maxData()) {
+          throw QuicError.flowControl;
+        }
+        final nextMax = frame.data.isEmpty && !frame.data.fin
+            ? oldMax
+            : (frame.data.maxOff > oldMax ? frame.data.maxOff : oldMax);
+        final growth = nextMax - oldMax;
+        if (_receivedTotal + growth > _localFc.maxData) {
+          throw QuicError.flowControl;
+        }
+        stream.recv.write(frame.data);
+        _receivedTotal += growth;
+        // Bytes for a stream we stopped reading are discarded on arrival:
+        // return their connection credit at once, or each cancelled
+        // upload would lower MAX_DATA for good (RFC 9000 §4.1, §3.5).
+        if (stream.recv.isDraining && growth > 0) _localFc.addConsumed(growth);
       } else if (frame is AckFrame) {
         _onAckFrame(epoch, frame);
       } else if (frame is HandshakeDoneFrame) {
         // RFC 9001 §4.1.2: server-only frame; receipt confirms the
-        // handshake to the client and allows it to drop Handshake keys.
-        if (!isServer) _handshakeConfirmed = true;
+        // handshake to the client, which then discards Handshake keys
+        // (§4.9.2).
+        if (!isServer) {
+          _handshakeConfirmed = true;
+          discardEpoch(Epoch.handshake);
+        }
       } else if (frame is ResetStreamFrame) {
         // RFC 9000 §3.2: incoming RESET_STREAM closes the receive
         // half abruptly with the peer-declared final size.
+        _checkPeerStreamFrame(frame.streamId, peerSends: true);
+        if (_isCollectedStream(frame.streamId)) continue;
         final s = _getOrCreateStream(frame.streamId);
-        s.recv.reset(frame.errorCode, frame.finalSize);
+        if (frame.finalSize > s.recv.maxData()) throw QuicError.flowControl;
+        final growth = frame.finalSize > s.recv.maxOff
+            ? frame.finalSize - s.recv.maxOff
+            : 0;
+        if (_receivedTotal + growth > _localFc.maxData) {
+          throw QuicError.flowControl;
+        }
+        final reset = s.recv.reset(frame.errorCode, frame.finalSize);
+        _receivedTotal += growth;
+        _localFc.addConsumed(reset.consumedFlowcontrol);
       } else if (frame is StopSendingFrame) {
         // RFC 9000 §3.5: peer no longer wants our data. Stop the
         // send buffer and queue a matching RESET_STREAM back so the
         // peer learns our final size.
+        _checkPeerStreamFrame(frame.streamId, peerSends: false);
         final s = _streams[frame.streamId];
         if (s != null && !s.send.isShutdown) {
-          final finalSize = s.send.offBack;
           try {
             s.send.stop(frame.errorCode);
           } on QuicError {
             // Already errored: nothing more to do.
           }
+          // After stop(): the offset sent so far (RFC 9000 §4.5).
+          final finalSize = s.send.offBack;
           _pendingStreamCtrl.add(
             ResetStreamFrame(
               streamId: frame.streamId,
@@ -864,6 +1022,7 @@ class Connection {
       } else if (frame is MaxStreamDataFrame) {
         // RFC 9000 §4.2: peer is granting more send credit for a
         // single stream.
+        _checkPeerStreamFrame(frame.streamId, peerSends: false);
         final s = _streams[frame.streamId];
         if (s != null) s.send.updateMaxData(frame.max);
       } else if (frame is MaxDataFrame) {
@@ -902,10 +1061,12 @@ class Connection {
       } else if (frame is MaxStreamsBidiFrame) {
         // RFC 9000 §4.6: monotonically-increasing cap on the number
         // of bidi streams we may initiate.
+        _peerStreamLimitsReceived = true;
         if (frame.max > _peerMaxStreamsBidi) {
           _peerMaxStreamsBidi = frame.max;
         }
       } else if (frame is MaxStreamsUniFrame) {
+        _peerStreamLimitsReceived = true;
         if (frame.max > _peerMaxStreamsUni) {
           _peerMaxStreamsUni = frame.max;
         }
@@ -932,12 +1093,7 @@ class Connection {
             _peerCids.remove(s);
             _pendingStreamCtrl.add(RetireConnectionIdFrame(s));
           }
-          // The one in use was retired: move to the oldest left.
-          if (!_peerCids.containsKey(_activePeerCidSeq) &&
-              _peerCids.isNotEmpty) {
-            _activePeerCidSeq = (_peerCids.keys.toList()..sort()).first;
-            peerCid = Uint8List.fromList(_peerCids[_activePeerCidSeq]!.connId);
-          }
+          _usePeerCidIfActiveRetired();
         }
         // RFC 9000 §5.1.1: peer must not give us more active CIDs
         // than we advertised. Treat the breach as the spec's
@@ -946,9 +1102,16 @@ class Connection {
           throw QuicError.idLimit;
         }
       } else if (frame is RetireConnectionIdFrame) {
-        // RFC 9000 §5.1.2: peer is retiring one of the CIDs we
-        // issued. Drop it from our local pool.
-        final retired = _localCids.remove(frame.seqNum);
+        // RFC 9000 §19.16: retiring a sequence number we never issued is
+        // a PROTOCOL_VIOLATION (MUST), and so is retiring the CID this
+        // packet was sent to (MAY).
+        if (frame.seqNum >= _nextLocalCidSeq) throw QuicError.invalidPacket;
+        final retired = _localCids[frame.seqNum] ?? (frame.seqNum == 0 ? localCid : null);
+        if (retired != null && _bytesEqual(retired, hdr.dcid.bytes)) {
+          throw QuicError.invalidPacket;
+        }
+        // The peer is retiring one of the CIDs we issued (§5.1.2).
+        _localCids.remove(frame.seqNum);
         if (retired != null) _retiredLocalCids.add(retired);
       } else if (frame is DataBlockedFrame) {
         // RFC 9000 §19.12: signalling frame, no state change
@@ -958,6 +1121,7 @@ class Connection {
           _peerDataBlockedAt = frame.limit;
         }
       } else if (frame is StreamDataBlockedFrame) {
+        _checkPeerStreamFrame(frame.streamId, peerSends: true);
         final prev = _peerStreamDataBlockedAt[frame.streamId] ?? 0;
         if (frame.limit > prev) {
           _peerStreamDataBlockedAt[frame.streamId] = frame.limit;
@@ -977,16 +1141,11 @@ class Connection {
         // further packets on this connection.
         _isDraining = true;
         _pendingClose = null;
+        peerCloseErrorCode =
+            frame is ConnectionCloseFrame ? frame.errorCode : (frame as ApplicationCloseFrame).errorCode;
+        peerCloseIsApp = frame is ApplicationCloseFrame;
       }
     }
-
-    return ConnectionRecvInfo(
-      epoch: epoch,
-      packetType: hdr.ty,
-      pktNum: fullPn,
-      bytesRead: buf.length,
-      sourceCid: hdr.ty == PacketType.short ? null : hdr.scid,
-    );
   }
 
   /// Process a UDP datagram that may carry one or more coalesced QUIC
@@ -1080,17 +1239,20 @@ class Connection {
     // RFC 9000 §10.2.2 — draining: silently drop send attempts.
     if (_isDraining) return null;
 
-    // RFC 9000 §8.1 — server-side anti-amplification: stop generating
-    // before we exceed 3× the bytes received from an unvalidated peer.
-    // Generating-then-dropping would leak the consumed CRYPTO/STREAM
-    // offsets, so we bail at the top instead. As _bytesReceived grows
-    // (peer retransmits, sends a fresh Initial), the cap reopens and
-    // the next send() picks up where this one left off.
-    if (isServer &&
-        !_addressValidated &&
-        _bytesSent >= kMaxAmplificationFactor * _bytesReceived) {
-      return null;
-    }
+    // RFC 9000 §8.1 — server-side anti-amplification: never send more
+    // than 3× the bytes received from an unvalidated peer. Generating-
+    // then-dropping would leak the consumed CRYPTO/STREAM offsets, so we
+    // bail at the top when nothing fits, and otherwise build a datagram
+    // no larger than what remains (D17). As _bytesReceived grows (peer
+    // retransmits, sends a fresh Initial), the cap reopens and the next
+    // send() picks up where this one left off.
+    final amplificationLimited = isServer && !_addressValidated;
+    final allowance = amplificationLimited
+        ? kMaxAmplificationFactor * _bytesReceived - _bytesSent
+        : recovery.maxDatagramSize;
+    if (allowance <= 0) return null;
+    final datagramLimit =
+        allowance < recovery.maxDatagramSize ? allowance : recovery.maxDatagramSize;
 
     final cc = spaces.crypto(epoch);
     final seal = cc.cryptoSeal;
@@ -1108,7 +1270,30 @@ class Connection {
       return bytes;
     }
 
+    // Reserve one maximum-sized packet; ACK-only stays eligible, and recovery
+    // exposes its PRR/PTO allowance through cwndAvailable().
+    final congestionLimited = enforceCongestionWindow &&
+        recovery.cwndAvailable() < recovery.maxDatagramSize;
     final space = spaces.spaces(epoch);
+    AckFrame? ackFrame;
+    if (space.ackElicited && !space.recvPktNeedAck.isEmpty) {
+      ackFrame = AckFrame(ackDelay: 0, ranges: space.recvPktNeedAck);
+    }
+    final headerBudget = epoch == Epoch.application && !_zeroRttSendActive
+        ? 1 + dcid.length + 4 + 16
+        : dcid.length + localCid.length + (_initialToken?.length ?? 0) + 128;
+    var payloadAvailable = datagramLimit -
+        headerBudget -
+        (ackFrame?.wireLen() ?? 0);
+    // headerBudget over-estimates the header, so a datagram built within
+    // payloadAvailable never exceeds datagramLimit.
+    if (amplificationLimited && payloadAvailable < 0) return null;
+    bool reserveFrame(Frame frame) {
+      final length = frame.wireLen();
+      if (length > payloadAvailable) return false;
+      payloadAvailable -= length;
+      return true;
+    }
 
     // Stage 0: drain any frames the recovery layer has declared lost
     // since the last call. We don't re-emit them inline — instead we
@@ -1124,10 +1309,7 @@ class Connection {
         cc.cryptoStream.send.retransmit(lost.data.offset, lost.data.len);
       } else if (lost is StreamFrame) {
         final s = _streams[lost.streamId];
-        if (s != null) {
-          s.send.retransmit(lost.data.offset, lost.data.len);
-          if (lost.data.fin) s.send.retransmitFin();
-        }
+        if (s != null) s.send.retransmit(lost.data.offset, lost.data.len, fin: lost.data.fin);
       } else if (lost is HandshakeDoneFrame) {
         _handshakeDoneSent = false;
       } else {
@@ -1139,9 +1321,12 @@ class Connection {
     // Stage 1: drain whatever CRYPTO bytes are flushable on this epoch.
     CryptoFrame? cryptoFrame;
     final stream = cc.cryptoStream;
-    if (stream.isFlushable()) {
+    if (!congestionLimited && stream.isFlushable() && payloadAvailable > 25) {
       final off = stream.send.offFront();
-      final scratch = Uint8List(_maxCryptoFramePayloadPerPacket);
+      final available = payloadAvailable - 25;
+      final scratch = Uint8List(available < _maxCryptoFramePayloadPerPacket
+          ? available
+          : _maxCryptoFramePayloadPerPacket);
       final (n, _) = stream.send.emit(scratch);
       if (n > 0) {
         cryptoFrame = CryptoFrame(
@@ -1151,21 +1336,18 @@ class Connection {
             false,
           ),
         );
+        reserveFrame(cryptoFrame);
       }
-    }
-
-    // Stage 2: piggy-back an ACK frame if the peer owes one.
-    AckFrame? ackFrame;
-    if (space.ackElicited && !space.recvPktNeedAck.isEmpty) {
-      ackFrame = AckFrame(ackDelay: 0, ranges: space.recvPktNeedAck);
     }
 
     // Stage 2a: drain queued RESET_STREAM / STOP_SENDING control
     // frames the application (or our STOP_SENDING-handler) enqueued.
     final ctrlFrames = <Frame>[];
-    if (epoch == Epoch.application) {
-      ctrlFrames.addAll(_pendingStreamCtrl);
-      _pendingStreamCtrl.clear();
+    if (epoch == Epoch.application && !congestionLimited) {
+      while (_pendingStreamCtrl.isNotEmpty) {
+        if (!reserveFrame(_pendingStreamCtrl.first)) break;
+        ctrlFrames.add(_pendingStreamCtrl.removeAt(0));
+      }
     }
 
     // Stage 2b: emit MAX_STREAM_DATA for every stream whose receive
@@ -1173,16 +1355,20 @@ class Connection {
     // value as we go so the next call doesn't re-emit the same update.
     final fcFrames = <Frame>[];
     if (epoch == Epoch.application) {
-      final now = DateTime.now();
-      // Reclaim fully-closed streams before scanning per-stream windows.
       _collectCompletedStreams();
+    }
+    if (epoch == Epoch.application && !congestionLimited) {
+      final now = quicNow();
       for (final s in _streams.values) {
         if (s.recv.almostFull()) {
           // Grow the window when the peer uses it up within two RTTs.
           s.recv.autotuneWindow(now, recovery.rttStats.smoothedRtt);
           final nextMax = s.recv.maxDataNext();
-          fcFrames.add(MaxStreamDataFrame(streamId: s.id, max: nextMax));
-          s.recv.updateMaxData(now);
+          final frame = MaxStreamDataFrame(streamId: s.id, max: nextMax);
+          if (reserveFrame(frame)) {
+            fcFrames.add(frame);
+            s.recv.updateMaxData(now);
+          }
         }
       }
       // Connection-level MAX_DATA (RFC 9000 §4.1) — fires when the
@@ -1190,25 +1376,37 @@ class Connection {
       if (_localFc.shouldUpdateMaxData()) {
         _localFc.autotuneWindow(now, recovery.rttStats.smoothedRtt);
         final next = _localFc.maxDataNext();
-        fcFrames.add(MaxDataFrame(next));
-        _localFc.updateMaxData(now);
+        final frame = MaxDataFrame(next);
+        if (reserveFrame(frame)) {
+          fcFrames.add(frame);
+          _localFc.updateMaxData(now);
+        }
       }
-      // Stream-count credit (RFC 9000 §4.6) — raise the per-type limit
-      // and emit MAX_STREAMS before the peer runs out, so a long-lived
-      // connection can keep opening streams (one bidi stream per request).
-      if (_localMaxStreamsBidi - _peerBidiOpened < _streamCreditLowWater) {
-        _localMaxStreamsBidi = _peerBidiOpened + _streamCreditStep;
-        fcFrames.add(MaxStreamsBidiFrame(_localMaxStreamsBidi));
+      // Stream-count credit (RFC 9000 §4.6): one slot back for every
+      // peer stream that closed, sent in batches, so the number of
+      // concurrently open peer streams stays bounded.
+      final bidiTarget = _initialLocalMaxStreams + _peerBidiClosed;
+      if (bidiTarget - _localMaxStreamsBidi >= _streamCreditBatch) {
+        final frame = MaxStreamsBidiFrame(bidiTarget);
+        if (reserveFrame(frame)) {
+          _localMaxStreamsBidi = bidiTarget;
+          fcFrames.add(frame);
+        }
       }
-      if (_localMaxStreamsUni - _peerUniOpened < _streamCreditLowWater) {
-        _localMaxStreamsUni = _peerUniOpened + _streamCreditStep;
-        fcFrames.add(MaxStreamsUniFrame(_localMaxStreamsUni));
+      final uniTarget = _initialLocalMaxStreams + _peerUniClosed;
+      if (uniTarget - _localMaxStreamsUni >= _streamCreditBatch) {
+        final frame = MaxStreamsUniFrame(uniTarget);
+        if (reserveFrame(frame)) {
+          _localMaxStreamsUni = uniTarget;
+          fcFrames.add(frame);
+        }
       }
       // PATH_RESPONSE echoes (RFC 9000 §8.2.2). These are not
       // ack-eliciting on their own per the spec but we still need to
       // get them on the wire — they piggyback on whatever else this
       // packet carries.
       while (_pendingPathResponses.isNotEmpty) {
+        if (!reserveFrame(PathResponseFrame(_pendingPathResponses.first))) break;
         final data = _pendingPathResponses.removeAt(0);
         fcFrames.add(PathResponseFrame(data));
       }
@@ -1218,29 +1416,25 @@ class Connection {
     // the packet; the rest go in the next ones. Only valid on the
     // application epoch.
     final dgramFrames = <DatagramFrame>[];
-    var dgramBytes = 0;
-    // RFC 9002 §7: new data (STREAM, DATAGRAM) goes out only while the
-    // congestion window has room; ACKs, control frames and probes always.
-    final cwndOpen = !enforceCongestionWindow || recovery.cwndAvailable() > 0;
-    if (epoch == Epoch.application && cwndOpen) {
+    if (epoch == Epoch.application && !congestionLimited) {
       while (_dgramSendQueue.isNotEmpty) {
-        final next = _dgramSendQueue.first.length + 9;
-        if (dgramFrames.isNotEmpty &&
-            dgramBytes + next > _streamFramesPayloadBudget) {
-          break;
-        }
+        if (!reserveFrame(DatagramFrame(_dgramSendQueue.first))) break;
         dgramFrames.add(DatagramFrame(_dgramSendQueue.removeAt(0)));
-        dgramBytes += next;
       }
     }
 
     // Stage 2b: server emits HANDSHAKE_DONE exactly once on the
-    // application epoch as soon as application keys exist.
+    // application epoch, once the handshake is complete: the client
+    // Finished is verified (RFC 9001 §4.1.2). Sent earlier, it would let
+    // the client drop its Handshake keys before its Finished is acked.
     HandshakeDoneFrame? hdFrame;
     if (isServer &&
         epoch == Epoch.application &&
+        !congestionLimited &&
         !_handshakeDoneSent &&
-        cc.cryptoSeal != null) {
+        _serverHandshakeComplete &&
+        cc.cryptoSeal != null &&
+        reserveFrame(const HandshakeDoneFrame())) {
       hdFrame = const HandshakeDoneFrame();
     }
 
@@ -1248,31 +1442,65 @@ class Connection {
     // \u00a78.1.3) alongside HANDSHAKE_DONE when a tokenIssuer is configured.
     if (isServer &&
         epoch == Epoch.application &&
+        !congestionLimited &&
         !_newTokenEmitted &&
         cc.cryptoSeal != null &&
         tokenIssuer != null) {
       final tok = tokenIssuer!();
       if (tok.isNotEmpty) {
-        ctrlFrames.add(NewTokenFrame(Uint8List.fromList(tok)));
+        final frame = NewTokenFrame(Uint8List.fromList(tok));
+        if (reserveFrame(frame)) {
+          ctrlFrames.add(frame);
+        } else {
+          _pendingStreamCtrl.add(frame);
+        }
         _newTokenEmitted = true;
       }
     }
 
     // Stage 3: drain flushable application streams into STREAM frames
-    // in round-robin order, packing as many as fit within
+    // in priority order (D13, RFC 9218), packing as many as fit within
     // `_streamFramesPayloadBudget` (only valid in the application
-    // epoch). The cursor advances past every stream we visit so the
-    // *next* `send()` call starts from a different stream — preventing
-    // any one stream from monopolising the wire.
+    // epoch). Only flushable streams are ordered, so idle streams cost
+    // one check per packet. Incremental streams rotate: the next
+    // `send()` call starts after the last one served.
     final streamFrames = <StreamFrame>[];
-    if (epoch == Epoch.application && _streams.isNotEmpty && cwndOpen) {
-      final ids = _streams.keys.toList()..sort();
-      var streamPayloadUsed = dgramBytes;
+    if (epoch == Epoch.application &&
+        !congestionLimited &&
+        _streams.isNotEmpty) {
+      final flushable = <Stream>[
+        for (final stream in _streams.values)
+          if (stream.isFlushable()) stream,
+      ];
+      flushable.sort((a, b) {
+        if (a.urgency != b.urgency) return a.urgency - b.urgency;
+        if (a.incremental != b.incremental) return a.incremental ? 1 : -1;
+        return a.id - b.id;
+      });
+      final ids = <int>[];
+      var i = 0;
+      while (i < flushable.length) {
+        final urgency = flushable[i].urgency;
+        while (i < flushable.length && flushable[i].urgency == urgency && !flushable[i].incremental) {
+          ids.add(flushable[i++].id);
+        }
+        final group = <int>[];
+        while (i < flushable.length && flushable[i].urgency == urgency) {
+          group.add(flushable[i++].id);
+        }
+        if (group.isEmpty) continue;
+        final cursor = _streamRrCursors[urgency];
+        var start = cursor == null ? 0 : group.indexWhere((id) => id > cursor);
+        if (start < 0) start = 0;
+        for (var index = 0; index < group.length; index++) {
+          ids.add(group[(start + index) % group.length]);
+        }
+      }
+      var streamPayloadUsed = 0;
       // Visit every stream exactly once per call, starting from the
       // cursor. We re-emit one frame per visit; further bytes on the
       // same stream will be drained on subsequent `send()` calls.
-      for (var i = 0; i < ids.length; i++) {
-        final id = ids[(_streamRrCursor + i) % ids.length];
+      for (final id in ids) {
         final s = _streams[id]!;
         if (!s.isFlushable()) continue;
         if (streamFrames.length >= _maxStreamFramesPerPacket) break;
@@ -1285,12 +1513,22 @@ class Connection {
         final connCredit = _peerMaxData > 0
             ? (_peerMaxData - _sentTotal)
             : null;
-        if (connCredit != null && connCredit <= 0) break;
-
         final off = s.send.offFront();
         var remaining = _streamFramesPayloadBudget - streamPayloadUsed;
-        if (connCredit != null && connCredit < remaining) {
-          remaining = connCredit;
+        final packetCredit = payloadAvailable - 25;
+        if (packetCredit <= 0) break;
+        if (packetCredit < remaining) remaining = packetCredit;
+        if (connCredit != null) {
+          final previouslySent = _sentStreamHighOffsets[id] ?? 0;
+          final allowedEnd = previouslySent + (connCredit > 0 ? connCredit : 0);
+          final allowed = allowedEnd - off;
+          if (allowed <= 0) {
+            // A FIN with no data uses no credit (RFC 9000 §4.1).
+            if (!s.send.finToSend()) continue;
+            remaining = 0;
+          } else if (allowed < remaining) {
+            remaining = allowed;
+          }
         }
         final scratch = Uint8List(remaining < 4096 ? remaining : 4096);
         final (n, fin) = s.send.emit(scratch);
@@ -1304,14 +1542,13 @@ class Connection {
           ),
         );
         streamFrames.add(frame);
+        reserveFrame(frame);
         streamPayloadUsed += frame.wireLen();
-        _sentTotal += n;
+        _chargeNewStreamBytes(s.id, off, n);
       }
-      if (streamFrames.isNotEmpty) {
-        // Advance cursor past the last stream we emitted from, so the
-        // next call rotates to a different starting point.
-        final lastId = streamFrames.last.streamId;
-        _streamRrCursor = (ids.indexOf(lastId) + 1) % ids.length;
+      for (final frame in streamFrames) {
+        final s = _streams[frame.streamId]!;
+        if (s.incremental) _streamRrCursors[s.urgency] = s.id;
       }
     }
 
@@ -1324,9 +1561,11 @@ class Connection {
     if (cryptoFrame == null &&
         streamFrames.isEmpty &&
         hdFrame == null &&
-        recovery.lossProbes(epoch) > 0) {
+        recovery.lossProbes(epoch) > 0 &&
+        reserveFrame(const PingFrame())) {
+      // Counted as a probe in recovery.onPacketSent, like any
+      // ack-eliciting packet.
       pingFrame = const PingFrame();
-      recovery.pingSent(epoch);
     }
     // An application [ping]: any ack-eliciting frame will do.
     if (epoch == Epoch.application && _pingRequested) {
@@ -1363,7 +1602,10 @@ class Connection {
     PingFrame? pmtudPingFrame;
     var pmtudProbeArmed = false;
     if (pktType == PacketType.short &&
+        !congestionLimited &&
+        !amplificationLimited &&
         discoverPmtu &&
+        pmtud.getProbeSize() <= recovery.cwndAvailable() &&
         !_zeroRttSendActive &&
         pmtud.shouldProbe() &&
         _pmtudProbePn == null) {
@@ -1421,29 +1663,22 @@ class Connection {
         : null;
     final tokenLen = initialToken?.length ?? 0;
 
-    // RFC 9000 §14.1: a client expands every datagram carrying an Initial
-    // packet to 1200 bytes; servers drop smaller ones. Padding the Initial
-    // itself does it whatever follows it in the datagram.
-    PaddingFrame? initialPad;
-    if (pktType == PacketType.initial && !isServer) {
-      final size =
-          1 +
-          4 +
-          1 +
-          dcid.length +
-          1 +
-          localCid.length +
-          varintLen(tokenLen) +
-          tokenLen +
-          2 +
-          pnLen +
-          payloadLen +
-          16;
-      if (size < minInitialDatagramSize) {
-        initialPad = PaddingFrame(minInitialDatagramSize - size);
-        payloadLen += initialPad.len;
+    // RFC 9000 §14.1: a client MUST pad datagrams carrying ack-eliciting
+    // Initial packets to at least 1200 bytes; a server's anti-amplification
+    // allowance (§8.1) is three times what it receives.
+    PaddingFrame? initialPadFrame;
+    final initialAckEliciting = cryptoFrame != null || pingFrame != null ||
+        ctrlFrames.isNotEmpty || streamFrames.isNotEmpty;
+    if (!isServer && pktType == PacketType.initial && initialAckEliciting) {
+      final headerLen = 1 + 4 + 1 + dcid.length + 1 + localCid.length +
+          varintLen(tokenLen) + tokenLen + 2 + pnLen;
+      final padNeeded = minClientInitialLen - (headerLen + payloadLen + 16);
+      if (padNeeded > 0) {
+        initialPadFrame = PaddingFrame(padNeeded);
+        payloadLen += padNeeded;
       }
     }
+
     final buf = Uint8List(
       payloadLen + dcid.length + localCid.length + tokenLen + 128,
     );
@@ -1484,7 +1719,7 @@ class Connection {
       f.toBytes(w);
     }
     if (pmtudPadFrame != null) pmtudPadFrame.toBytes(w);
-    if (initialPad != null) initialPad.toBytes(w);
+    if (initialPadFrame != null) initialPadFrame.toBytes(w);
 
     final totalLen = encryptPkt(
       Octets.withSlice(buf),
@@ -1497,6 +1732,7 @@ class Connection {
 
     space.onPacketSent(pn);
     space.ackElicited = false;
+    if (epoch == Epoch.handshake) _maybeDiscardHandshake();
 
     if (qlog != null) {
       final qframes = <Map<String, Object?>>[
@@ -1545,11 +1781,16 @@ class Connection {
     ];
     if (hdFrame != null) _handshakeDoneSent = true;
     final ackEliciting =
-        trackedFrames.isNotEmpty || pingFrame != null || pmtudPingFrame != null;
+      trackedFrames.isNotEmpty ||
+      pingFrame != null ||
+      pmtudPingFrame != null ||
+      ctrlFrames.isNotEmpty ||
+      fcFrames.isNotEmpty ||
+      dgramFrames.isNotEmpty;
     if (ackEliciting) {
       // Sending an ack-eliciting packet also resets the idle timer
       // (RFC 9000 §10.1.1).
-      _lastActivity = DateTime.now();
+      _lastActivity = quicNow();
     }
     if (pmtudProbeArmed) {
       _pmtudProbePn = pn;
@@ -1559,7 +1800,7 @@ class Connection {
     recovery.onPacketSent(
       pkt: Sent(
         pktNum: pn,
-        timeSent: DateTime.now(),
+        timeSent: quicNow(),
         size: totalLen,
         frames: trackedFrames,
         ackEliciting: ackEliciting,
@@ -1569,13 +1810,13 @@ class Connection {
       ),
       epoch: epoch,
       handshakeStatus: _handshakeStatus(),
-      now: DateTime.now(),
+      now: quicNow(),
     );
 
     _emitMetricsUpdatedIfChanged();
 
     _bytesSent += totalLen;
-    pacer.onSent(totalLen, DateTime.now());
+    pacer.onSent(totalLen, quicNow());
     return Uint8List.fromList(Uint8List.sublistView(buf, 0, totalLen));
   }
 
@@ -1839,16 +2080,57 @@ class Connection {
   /// a single outgoing packet. Bounds frame-overhead amplification.
   static const int _maxStreamFramesPerPacket = 8;
 
-  /// Returns the [Stream] for [id], creating it on first touch with
-  /// large default flow-control windows. The bidi/local hints are
-  /// derived from the standard QUIC stream-id encoding but do not yet
-  /// enforce any limits.
-  Stream _getOrCreateStream(int id) {
-    final existing = _streams[id];
-    if (existing != null) return existing;
+  int _streamClass(int id) {
     final isClientInitiated = (id & 0x1) == 0;
     final isLocal = isClientInitiated == !isServer;
     final bidi = (id & 0x2) == 0;
+    return (isLocal ? 0 : 2) | (bidi ? 0 : 1);
+  }
+
+  /// RFC 9000 §19.4-§19.5, §19.8, §19.10, §19.13: a peer frame may not
+  /// name a locally initiated stream we have not opened, nor use a
+  /// unidirectional stream in the wrong direction: [peerSends] frames
+  /// (STREAM, RESET_STREAM, STREAM_DATA_BLOCKED) are about data the peer
+  /// sends, the others (STOP_SENDING, MAX_STREAM_DATA) about data we send.
+  void _checkPeerStreamFrame(int id, {required bool peerSends}) {
+    final isLocal = ((id & 0x1) == 0) == !isServer;
+    if (isLocal && !_streams.containsKey(id) && !_isCollectedStream(id)) {
+      throw QuicError.invalidStreamState(id);
+    }
+    final uni = (id & 0x2) != 0;
+    if (uni && isLocal == peerSends) throw QuicError.invalidStreamState(id);
+  }
+
+  bool _isCollectedStream(int id) =>
+      _collectedStreamSequences[_streamClass(id)]?.contains(id >> 2) ?? false;
+
+  void _rememberCollectedStream(int id) {
+    final sequences = _collectedStreamSequences.putIfAbsent(
+      _streamClass(id),
+      RangeSet.new,
+    );
+    final sequence = id >> 2;
+    sequences.insert(sequence, sequence + 1);
+  }
+
+  /// Returns the [Stream] for [id], enforcing stream credit on first creation.
+  Stream _getOrCreateStream(int id) {
+    final existing = _streams[id];
+    if (existing != null) return existing;
+    if (_isCollectedStream(id)) throw QuicError.done;
+    final isClientInitiated = (id & 0x1) == 0;
+    final isLocal = isClientInitiated == !isServer;
+    final bidi = (id & 0x2) == 0;
+    final opened = (id >> 2) + 1;
+    if (isLocal) {
+      if (_peerStreamLimitsReceived) {
+        final limit = bidi ? _peerMaxStreamsBidi : _peerMaxStreamsUni;
+        if (opened > limit) throw QuicError.streamLimit;
+      }
+    } else {
+      final limit = bidi ? _localMaxStreamsBidi : _localMaxStreamsUni;
+      if (opened > limit) throw QuicError.streamLimit;
+    }
     // Derive the per-stream send credit from the peer's transport
     // parameters once they have been ingested. Until then (e.g. tests
     // that bypass the TLS driver) fall back to the legacy default so
@@ -1863,21 +2145,26 @@ class Connection {
     } else {
       peerCredit = 0;
     }
+    final maxRxData = isLocal
+        ? (bidi ? _localInitialMaxStreamDataBidiLocal : 0)
+        : (bidi
+              ? _localInitialMaxStreamDataBidiRemote
+              : _localInitialMaxStreamDataUni);
     final maxTxData = peerCredit > 0 ? peerCredit : _appStreamMaxData;
     final s = Stream(
       id: id,
-      maxRxData: localInitialMaxStreamData,
+      maxRxData: maxRxData,
       maxTxData: maxTxData,
       bidi: bidi,
       local: isLocal,
-      maxWindow: localMaxWindow,
+      maxWindow: _appStreamMaxData,
       seq: id,
+      urgency: 3,
     );
     _streams[id] = s;
     // Track how many streams the peer has opened so [send] can replenish
     // MAX_STREAMS credit before the peer exhausts it (RFC 9000 §4.6).
     if (!isLocal) {
-      final opened = (id >> 2) + 1;
       if (bidi) {
         if (opened > _peerBidiOpened) _peerBidiOpened = opened;
       } else {
@@ -1894,6 +2181,21 @@ class Connection {
     return _getOrCreateStream(id).send.write(data, fin);
   }
 
+  /// RFC 9218 priority: lower urgency goes first; within an urgency,
+  /// non-incremental streams are served one at a time in stream-ID order,
+  /// then incremental streams share the wire round-robin.
+  void setStreamPriority(int id, {required int urgency, bool incremental = true}) {
+    if (urgency < 0 || urgency > 7) {
+      throw ArgumentError.value(urgency, 'urgency', 'must be between 0 and 7');
+    }
+    final stream = _getOrCreateStream(id);
+    stream.urgency = urgency;
+    stream.incremental = incremental;
+    stream.priorityKey
+      ..urgency = urgency
+      ..incremental = incremental;
+  }
+
   /// Remove fully-closed streams (recv fin consumed + send fully acked, per
   /// [Stream.isComplete]) from [_streams] so memory is bounded by *concurrent*
   /// rather than *cumulative* stream count. MAX_STREAMS credit is tracked by
@@ -1906,8 +2208,29 @@ class Connection {
     if (done == null) return 0;
     for (final id in done) {
       _streams.remove(id);
+      _rememberCollectedStream(id);
+      _sentStreamHighOffsets.remove(id);
+      // A closed peer stream frees a slot for another (RFC 9000 §4.6).
+      final peerInitiated = ((id & 0x1) == 0) == isServer;
+      if (peerInitiated) {
+        if ((id & 0x2) == 0) {
+          _peerBidiClosed += 1;
+        } else {
+          _peerUniClosed += 1;
+        }
+      }
     }
     return done.length;
+  }
+
+  void _chargeNewStreamBytes(int streamId, int offset, int length) {
+    if (length <= 0) return;
+    final end = offset + length;
+    final previous = _sentStreamHighOffsets[streamId] ?? 0;
+    if (end > previous) {
+      _sentTotal += end - previous;
+      _sentStreamHighOffsets[streamId] = end;
+    }
   }
 
   /// Abort the send half of stream [id] (RFC 9000 §3.2). The next
@@ -1917,12 +2240,15 @@ class Connection {
   void streamReset(int id, int errorCode) {
     final s = _streams[id];
     if (s == null || s.send.isShutdown) return;
-    final finalSize = s.send.offBack;
     try {
       s.send.shutdown();
     } on QuicError {
       return;
     }
+    // The final size is what was sent (and charged to connection credit),
+    // not what the application wrote: unsent bytes are dropped by the
+    // reset, and counting them could exceed MAX_DATA (RFC 9000 §4.5).
+    final finalSize = s.send.offBack;
     _pendingStreamCtrl.add(
       ResetStreamFrame(
         streamId: id,
@@ -1938,7 +2264,8 @@ class Connection {
   void streamStopSending(int id, int errorCode) {
     final s = _getOrCreateStream(id);
     try {
-      s.recv.shutdown();
+      // Unread bytes are dropped; their credit goes back to the connection.
+      _localFc.addConsumed(s.recv.shutdown());
     } on QuicError {
       // Already shut down.
     }
@@ -1957,7 +2284,12 @@ class Connection {
     // frame would exceed that cap.
     final cap = _peerMaxDatagramFrameSize;
     if (cap == null) throw QuicError.invalidState;
-    if (data.length > cap - 1) throw QuicError.invalidFrame;
+    final frameLength = DatagramFrame(data).wireLen();
+    final headerLength = 1 + (peerCid?.length ?? 20) + 4 + 16;
+    if (frameLength > cap ||
+        frameLength > recovery.maxDatagramSize - headerLength) {
+      throw QuicError.invalidFrame;
+    }
     _dgramSendQueue.add(Uint8List.fromList(data));
     // Waiting for the congestion window: real-time data goes stale, so
     // the oldest is dropped rather than queued without bound.
@@ -1997,20 +2329,6 @@ class Connection {
   /// True once a PATH_RESPONSE for one of our PATH_CHALLENGEs has
   /// been observed.
   bool get isPathValidated => _pathValidated;
-
-  /// Drops [epoch]'s keys and packet-number space and forgets its
-  /// packets in flight for loss recovery (RFC 9001 §4.9, RFC 9002
-  /// §6.4): left in flight, a PTO would keep probing a space nothing can
-  /// be sent in any more, and data lost in 1-RTT packets would never be
-  /// retransmitted.
-  void discardEpoch(Epoch epoch) {
-    spaces.dropEpochState(epoch);
-    recovery.onPktNumSpaceDiscarded(
-      epoch: epoch,
-      handshakeStatus: _handshakeStatus(),
-      now: DateTime.now(),
-    );
-  }
 
   /// True once the peer has echoed [challenge] (a payload given to
   /// [sendPathChallenge]) in a PATH_RESPONSE: validation of the path
@@ -2055,6 +2373,19 @@ class Connection {
     return s != null && s.isReadable();
   }
 
+  int? streamRecvError(int id) => _streams[id]?.recv.error;
+
+  /// Bytes written so far on stream [id] (the end of its send buffer).
+  int streamWriteOffset(int id) => _streams[id]?.send.off ?? 0;
+
+  /// True once the peer has acknowledged every byte of stream [id]
+  /// below [offset] (or the stream was collected after completing).
+  bool streamAckedThrough(int id, int offset) {
+    final s = _streams[id];
+    if (s == null) return _isCollectedStream(id);
+    return s.send.ackOff() >= offset;
+  }
+
   /// Ids of the streams with readable data, a FIN or a reset to
   /// collect via [streamRecv], so an application needn't scan
   /// [streamIds] for them.
@@ -2085,8 +2416,10 @@ class Connection {
   /// retransmission and will be re-emitted on the next [send] for the
   /// matching epoch. On a PTO event, the next [send] is expected to
   /// carry probe data (currently the same lost-frame mechanism — PING
-  /// probes are not yet emitted on their own).
-  void onTimeout(DateTime now) {
+  /// probes are not yet emitted on their own). [now] defaults to
+  /// [quicNow]; an embedder passing its own time must use the same clock.
+  void onTimeout([DateTime? now]) {
+    now ??= quicNow();
     if (checkIdleTimeout(now)) return;
     recovery.onLossDetectionTimeout(
       handshakeStatus: _handshakeStatus(),
@@ -2131,11 +2464,11 @@ class Connection {
   /// requirement that idle-timeout closure be invisible to the peer.
   /// Returns `true` if the connection transitioned to draining as a
   /// result of this call.
-  bool checkIdleTimeout(DateTime now) {
+  bool checkIdleTimeout([DateTime? now]) {
     if (_isDraining || _pendingClose != null) return false;
     final deadline = idleTimeoutDeadline();
     if (deadline == null) return false;
-    if (now.isBefore(deadline)) return false;
+    if ((now ?? quicNow()).isBefore(deadline)) return false;
     _isDraining = true;
     return true;
   }
@@ -2159,6 +2492,12 @@ class Connection {
   /// otherwise ignored by the application layer.
   bool get isDraining => _isDraining;
 
+  /// The error code of the CONNECTION_CLOSE the peer sent, once one was
+  /// received; [peerCloseIsApp] tells whether it was an application close
+  /// (frame type 0x1d) rather than a transport one (0x1c).
+  int? peerCloseErrorCode;
+  bool peerCloseIsApp = false;
+
   /// Client-side: peer has confirmed the handshake via HANDSHAKE_DONE.
   /// Server-side: always returns false (the server is the one who
   /// emits it; it confirms the handshake on its end by virtue of
@@ -2181,6 +2520,15 @@ class Connection {
   /// Total stream-payload bytes ever emitted toward the peer. Test
   /// hook; not part of the public protocol surface.
   int get sentTotalForTest => _sentTotal;
+
+  /// The ACK delay (µs) passed to recovery for the last ACK frame (tests).
+  int? lastAckDelayUsForTest;
+
+  /// The bidirectional stream limit the peer has granted us (tests).
+  int get peerMaxStreamsBidiForTest => _peerMaxStreamsBidi;
+
+  /// Connection-level receive credit consumed so far (tests).
+  int get receiveConsumedForTest => _localFc.consumed;
 
   /// Peer's `initial_max_stream_data_bidi_local`: send credit for
   /// every bidi stream the peer has opened (RFC 9000 §18.2).
@@ -2290,6 +2638,7 @@ class Connection {
   /// decoded. Values that would lower an already-known limit are
   /// ignored.
   void setPeerInitialStreamLimits({int? bidi, int? uni}) {
+    if (bidi != null || uni != null) _peerStreamLimitsReceived = true;
     if (bidi != null) {
       _peerMaxStreamsBidi = bidi;
     }
@@ -2302,7 +2651,32 @@ class Connection {
   /// handshake (RFC 9000 §7.4). Currently seeds the initial stream
   /// limits; other peer-side TP fields will land here as the
   /// transport state machine is filled out.
+  /// RFC 9000 §7.3: the connection IDs in the handshake's transport
+  /// parameters must match those on the wire, which authenticates them.
+  /// Both sides check initial_source_connection_id against the Source
+  /// Connection ID of the peer's first Initial; a client also checks
+  /// original_destination_connection_id, and retry_source_connection_id
+  /// exactly when it accepted a Retry. Skipped when no Initial was
+  /// received (tests that set parameters without packets).
+  bool _peerCidParamsValid(TransportParams tp) {
+    final first = _peerFirstInitialScid;
+    if (first == null) return true;
+    bool same(ConnectionId? a, Uint8List b) => a != null && _bytesEqual(a.bytes, b);
+    if (!same(tp.initialSourceConnectionId, first)) return false;
+    if (isServer) return true;
+    final odcid = _originalDestConnectionId;
+    if (odcid != null && !same(tp.originalDestinationConnectionId, odcid)) return false;
+    final retry = _retrySourceConnectionId;
+    if (retry != null) return same(tp.retrySourceConnectionId, retry);
+    return tp.retrySourceConnectionId == null;
+  }
+
   void applyPeerTransportParams(TransportParams tp) {
+    if (!_peerCidParamsValid(tp)) {
+      // RFC 9000 §7.3: TRANSPORT_PARAMETER_ERROR; nothing is applied.
+      close(errorCode: 0x08);
+      return;
+    }
     setPeerInitialStreamLimits(
       bidi: tp.initialMaxStreamsBidi,
       uni: tp.initialMaxStreamsUni,
@@ -2314,6 +2688,10 @@ class Connection {
     _peerInitialMaxStreamDataBidiRemote = tp.initialMaxStreamDataBidiRemote;
     _peerInitialMaxStreamDataUni = tp.initialMaxStreamDataUni;
     _peerMaxIdleTimeout = tp.maxIdleTimeout;
+    // ACK Delay scaling and the peer's promised ACK delay (RFC 9000 §18.2;
+    // RFC 9002 §5.3 caps RTT adjustment, §6.2.1 adds it to the PTO).
+    _peerAckDelayExponent = tp.ackDelayExponent;
+    recovery.updateMaxAckDelay(Duration(milliseconds: tp.maxAckDelay));
     _peerActiveConnIdLimit = tp.activeConnIdLimit;
     _peerMaxDatagramFrameSize = tp.maxDatagramFrameSize;
     // RFC 9000 §18.2 — the server's stateless_reset_token TP binds a
@@ -2474,6 +2852,19 @@ class Connection {
     _seedCidPools();
     _peerCids.remove(seqNum);
     _pendingStreamCtrl.add(RetireConnectionIdFrame(seqNum));
+    _usePeerCidIfActiveRetired();
+  }
+
+  /// RFC 9000 §5.1.2 and §19.16: once a peer CID is retired we stop
+  /// using it, and the packet carrying RETIRE_CONNECTION_ID must not be
+  /// sent to it; switch to the lowest remaining one.
+  void _usePeerCidIfActiveRetired() {
+    final current = peerCid;
+    if (current == null || _peerCids.isEmpty) return;
+    if (_peerCids.values.any((c) => _bytesEqual(c.connId, current))) return;
+    final next = (_peerCids.keys.toList()..sort()).first;
+    _activePeerCidSeq = next;
+    peerCid = Uint8List.fromList(_peerCids[next]!.connId);
   }
 
   void _seedCidPools() {
@@ -2540,7 +2931,9 @@ class Connection {
     close(
       errorCode: appErrorCode,
       isApp: true,
-      reason: reason == null ? null : Uint8List.fromList(reason.codeUnits),
+        reason: reason == null
+          ? null
+          : Uint8List.fromList(reason.codeUnits),
     );
   }
 
@@ -2650,7 +3043,7 @@ class Connection {
     );
     space.onPacketSent(pn);
     _bytesSent += totalLen;
-    pacer.onSent(totalLen, DateTime.now());
+    pacer.onSent(totalLen, quicNow());
     return Uint8List.fromList(Uint8List.sublistView(buf, 0, totalLen));
   }
 
@@ -2661,6 +3054,13 @@ class Connection {
   /// is what frees memory + advances `SendBuf.ackOff()` and what makes
   /// the RTT/CC state machine see new samples.
   void _onAckFrame(Epoch epoch, AckFrame ack) {
+    // RFC 9000 §13.1: acknowledging a packet we never sent is a
+    // PROTOCOL_VIOLATION. This also bounds the qlog expansion below by
+    // the packets actually sent.
+    final largest = ack.ranges.largest;
+    if (largest != null && largest > (spaces.spaces(epoch).largestTxPktNum ?? -1)) {
+      throw QuicError.invalidPacket;
+    }
     // RFC 9001 §6.1: receipt of an ACK in the application epoch
     // confirms that the peer has processed at least one packet under
     // the latest set of 1-RTT keys, so a subsequent key update is now
@@ -2682,10 +3082,14 @@ class Connection {
     }
     recovery.onAckReceived(
       peerSentAckRanges: ack.ranges,
-      ackDelayUs: ack.ackDelay,
+      // RFC 9000 §19.3: ACK Delay is in units of 2^ack_delay_exponent µs;
+      // RFC 9002 §5.3: it is ignored in Initial and Handshake ACKs.
+      ackDelayUs: lastAckDelayUsForTest = epoch == Epoch.application
+          ? min(ack.ackDelay, 1 << 40) << _peerAckDelayExponent
+          : 0,
       epoch: epoch,
       handshakeStatus: _handshakeStatus(),
-      now: DateTime.now(),
+      now: quicNow(),
     );
 
     // RFC 8899 §4.6 / RFC 9000 §14.3: classify any in-flight DPLPMTUD
@@ -2715,8 +3119,7 @@ class Connection {
       } else if (f is StreamFrame) {
         final s = _streams[f.streamId];
         if (s != null) {
-          s.send.ackAndDrop(f.data.offset, f.data.len);
-          if (f.data.fin) s.send.ackFin();
+          s.send.ackAndDrop(f.data.offset, f.data.len, fin: f.data.fin);
         }
       }
     }
