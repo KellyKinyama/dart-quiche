@@ -11,6 +11,7 @@
 // driving (TLS handshake, application STREAM data) will flow once the
 // remaining wiring lands. It does not yet build outbound packets.
 
+import 'local_limits.dart';
 import 'dart:typed_data';
 import 'dart:math';
 
@@ -84,6 +85,9 @@ class Connection {
   /// True if this endpoint is the server.
   final bool isServer;
 
+  /// The size a client pads datagrams carrying Initial packets to.
+  static const minInitialDatagramSize = 1200;
+
   /// Optional qlog event sink. When non-null the connection emits
   /// `quic:packet_sent` (RFC qlog QUIC schema) on every successful
   /// send so embedders can build qvis-compatible traces. Set via the
@@ -127,9 +131,9 @@ class Connection {
   /// triggers a MAX_DATA frame once the remaining window drops below
   /// half. Defaults to 16 MiB which matches `_appStreamMaxData`.
   final FlowControl _localFc = FlowControl(
-    maxData: 16 * 1024 * 1024,
-    window: 16 * 1024 * 1024,
-    maxWindow: 16 * 1024 * 1024,
+    maxData: localInitialMaxData,
+    window: localInitialMaxData,
+    maxWindow: localMaxWindow,
   );
 
   /// Pending CONNECTION_CLOSE / CONNECTION_CLOSE-app frame queued by
@@ -1169,6 +1173,8 @@ class Connection {
       _collectCompletedStreams();
       for (final s in _streams.values) {
         if (s.recv.almostFull()) {
+          // Grow the window when the peer uses it up within two RTTs.
+          s.recv.autotuneWindow(now, recovery.rttStats.smoothedRtt);
           final nextMax = s.recv.maxDataNext();
           fcFrames.add(MaxStreamDataFrame(streamId: s.id, max: nextMax));
           s.recv.updateMaxData(now);
@@ -1177,6 +1183,7 @@ class Connection {
       // Connection-level MAX_DATA (RFC 9000 §4.1) — fires when the
       // aggregate consumed-vs-granted window drops below half.
       if (_localFc.shouldUpdateMaxData()) {
+        _localFc.autotuneWindow(now, recovery.rttStats.smoothedRtt);
         final next = _localFc.maxDataNext();
         fcFrames.add(MaxDataFrame(next));
         _localFc.updateMaxData(now);
@@ -1408,6 +1415,30 @@ class Connection {
         ? (_initialToken ?? Uint8List(0))
         : null;
     final tokenLen = initialToken?.length ?? 0;
+
+    // RFC 9000 §14.1: a client expands every datagram carrying an Initial
+    // packet to 1200 bytes; servers drop smaller ones. Padding the Initial
+    // itself does it whatever follows it in the datagram.
+    PaddingFrame? initialPad;
+    if (pktType == PacketType.initial && !isServer) {
+      final size =
+          1 +
+          4 +
+          1 +
+          dcid.length +
+          1 +
+          localCid.length +
+          varintLen(tokenLen) +
+          tokenLen +
+          2 +
+          pnLen +
+          payloadLen +
+          16;
+      if (size < minInitialDatagramSize) {
+        initialPad = PaddingFrame(minInitialDatagramSize - size);
+        payloadLen += initialPad.len;
+      }
+    }
     final buf = Uint8List(
       payloadLen + dcid.length + localCid.length + tokenLen + 128,
     );
@@ -1448,6 +1479,7 @@ class Connection {
       f.toBytes(w);
     }
     if (pmtudPadFrame != null) pmtudPadFrame.toBytes(w);
+    if (initialPad != null) initialPad.toBytes(w);
 
     final totalLen = encryptPkt(
       Octets.withSlice(buf),
@@ -1799,11 +1831,11 @@ class Connection {
     final maxTxData = peerCredit > 0 ? peerCredit : _appStreamMaxData;
     final s = Stream(
       id: id,
-      maxRxData: _appStreamMaxData,
+      maxRxData: localInitialMaxStreamData,
       maxTxData: maxTxData,
       bidi: bidi,
       local: isLocal,
-      maxWindow: _appStreamMaxData,
+      maxWindow: localMaxWindow,
       seq: id,
     );
     _streams[id] = s;
@@ -2523,11 +2555,35 @@ class Connection {
     final pktType = _packetTypeForSend(epoch);
     final pn = (space.largestTxPktNum ?? -1) + 1;
     const pnLen = 4;
-    final payloadLen = effective.wireLen();
+    var payloadLen = effective.wireLen();
     final initialToken = pktType == PacketType.initial
         ? (_initialToken ?? Uint8List(0))
         : null;
     final tokenLen = initialToken?.length ?? 0;
+
+    // RFC 9000 §14.1: a client expands every datagram carrying an Initial
+    // packet to 1200 bytes; servers drop smaller ones. Padding the Initial
+    // itself does it whatever follows it in the datagram.
+    PaddingFrame? initialPad;
+    if (pktType == PacketType.initial && !isServer) {
+      final size =
+          1 +
+          4 +
+          1 +
+          dcid.length +
+          1 +
+          localCid.length +
+          varintLen(tokenLen) +
+          tokenLen +
+          2 +
+          pnLen +
+          payloadLen +
+          16;
+      if (size < minInitialDatagramSize) {
+        initialPad = PaddingFrame(minInitialDatagramSize - size);
+        payloadLen += initialPad.len;
+      }
+    }
     final buf = Uint8List(
       payloadLen + dcid.length + localCid.length + tokenLen + 128,
     );
@@ -2548,6 +2604,7 @@ class Connection {
     encodePktNum(pn, pnLen, w);
     final payloadOffset = w.off;
     effective.toBytes(w);
+    if (initialPad != null) initialPad.toBytes(w);
     final totalLen = encryptPkt(
       Octets.withSlice(buf),
       pn,

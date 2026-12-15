@@ -1,5 +1,16 @@
 ## Unreleased
 
+- **Client Initial padding** (RFC 9000 §14.1, Q1): a client pads every
+  Initial packet to fill a 1200-byte datagram (also when closing during the
+  handshake). Servers drop smaller Initials, so a dart-quiche client could
+  not reach a server that enforces it - including another dart-quiche
+  endpoint that does.
+- **Flow control windows match the advertised limits** (Q2): connections
+  advertised 256 KiB per stream and 1 MiB per connection but only granted
+  more credit after half of a 16 MiB window was used, so every transfer
+  stopped dead at 256 KiB. The advertised limits now live in
+  `local_limits.dart` and seed the windows; windows auto-tune (double, up
+  to 16 MiB) when the peer uses one up within two RTTs, as quiche does.
 - **Connection ID rotation** (RFC 9000 §9.5): `issueSpareConnectionIds`
   keeps the peer supplied with unused IDs (up to its
   `active_connection_id_limit`, with random reset tokens);

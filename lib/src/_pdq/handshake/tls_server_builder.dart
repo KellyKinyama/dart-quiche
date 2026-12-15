@@ -16,6 +16,7 @@ import '../cipher/fingerprint.dart';
 import '../cipher/hash.dart';
 import 'server_hello.dart';
 import '../debug_log.dart';
+import '../../local_limits.dart';
 
 // import '../hash.dart';
 // import '../hkdf.dart';
@@ -228,10 +229,10 @@ Uint8List buildQuicTransportParameters({
     // ----------------------------------------------------------
     // Flow control / stream limits
     // ----------------------------------------------------------
-    ..._tp(tpInitialMaxData, 1 << 20),
-    ..._tp(tpInitialMaxStreamDataBidiLocal, 1 << 18),
-    ..._tp(tpInitialMaxStreamDataBidiRemote, 1 << 18),
-    ..._tp(tpInitialMaxStreamDataUni, 1 << 18),
+    ..._tp(tpInitialMaxData, localInitialMaxData),
+    ..._tp(tpInitialMaxStreamDataBidiLocal, localInitialMaxStreamData),
+    ..._tp(tpInitialMaxStreamDataBidiRemote, localInitialMaxStreamData),
+    ..._tp(tpInitialMaxStreamDataUni, localInitialMaxStreamData),
     // Modest initial stream grant; Connection.send() replenishes it via
     // MAX_STREAMS as the peer opens streams (one bidi stream per request).
     // MUST match Connection._initialLocalMaxStreams.
