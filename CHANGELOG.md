@@ -1,5 +1,11 @@
 ## Unreleased
 
+- **Lost control frames are sent again** (RFC 9000 §13.3, Q3): MAX_DATA,
+  MAX_STREAM_DATA and MAX_STREAMS (at their current values), RESET_STREAM,
+  STOP_SENDING, NEW_CONNECTION_ID, RETIRE_CONNECTION_ID, NEW_TOKEN and
+  HANDSHAKE_DONE. They were neither tracked nor repeated, so one lost
+  credit update stalled a stream for good. Packets carrying only control
+  frames are now ack-eliciting, as the RFC defines them.
 - **Client Initial padding** (RFC 9000 §14.1, Q1): a client pads every
   Initial packet to fill a 1200-byte datagram (also when closing during the
   handshake). Servers drop smaller Initials, so a dart-quiche client could
