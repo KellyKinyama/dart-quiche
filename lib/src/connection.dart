@@ -1310,6 +1310,11 @@ class Connection {
       } else if (lost is StreamFrame) {
         final s = _streams[lost.streamId];
         if (s != null) s.send.retransmit(lost.data.offset, lost.data.len, fin: lost.data.fin);
+      } else if (lost is HandshakeDoneFrame) {
+        _handshakeDoneSent = false;
+      } else {
+        final again = _retransmissionOf(lost);
+        if (again != null) _pendingStreamCtrl.add(again);
       }
     }
 
@@ -1764,11 +1769,15 @@ class Connection {
     // (RFC 9002 §2 — non-ack-eliciting).
     // DATAGRAM frames are ack-eliciting and count against the congestion
     // window (RFC 9221 §5.4), though a lost one is not sent again.
+    // Control frames are ack-eliciting too, and those RFC 9000 §13.3 says
+    // to repeat are sent again when lost (see [_retransmissionOf]).
     final trackedFrames = <Frame>[
       ?cryptoFrame,
       ...streamFrames,
       ?hdFrame,
       ...dgramFrames,
+      ...ctrlFrames,
+      ...fcFrames,
     ];
     if (hdFrame != null) _handshakeDoneSent = true;
     final ackEliciting =
@@ -1844,6 +1853,32 @@ class Connection {
   /// prefer this over the per-epoch [send] loop.
   Uint8List? sendNext() =>
       sendDatagram(const [Epoch.initial, Epoch.handshake, Epoch.application]);
+
+  /// What to send again for a lost control frame (RFC 9000 §13.3), or
+  /// null. Credit goes out at its current value, which may have grown since;
+  /// path probes, blocked signals and pings aren't repeated.
+  Frame? _retransmissionOf(Frame lost) {
+    switch (lost) {
+      case MaxStreamDataFrame(:final streamId):
+        final s = _streams[streamId];
+        if (s == null || s.recv.finOff != null) return null;
+        return MaxStreamDataFrame(streamId: streamId, max: s.recv.maxData());
+      case MaxDataFrame():
+        return MaxDataFrame(_localFc.maxData);
+      case MaxStreamsBidiFrame():
+        return MaxStreamsBidiFrame(_localMaxStreamsBidi);
+      case MaxStreamsUniFrame():
+        return MaxStreamsUniFrame(_localMaxStreamsUni);
+      case ResetStreamFrame() ||
+          StopSendingFrame() ||
+          NewConnectionIdFrame() ||
+          RetireConnectionIdFrame() ||
+          NewTokenFrame():
+        return lost;
+      default:
+        return null;
+    }
+  }
 
   static Epoch _epochFor(PacketType t) {
     switch (t) {

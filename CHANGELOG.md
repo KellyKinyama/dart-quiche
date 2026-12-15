@@ -1,16 +1,30 @@
 ## Unreleased
 
-- **Client Initial padding** (RFC 9000 §14.1, Q1): a client pads every
-  Initial packet to fill a 1200-byte datagram (also when closing during the
-  handshake). Servers drop smaller Initials, so a dart-quiche client could
-  not reach a server that enforces it - including another dart-quiche
-  endpoint that does.
-- **Flow control windows match the advertised limits** (Q2): connections
-  advertised 256 KiB per stream and 1 MiB per connection but only granted
-  more credit after half of a 16 MiB window was used, so every transfer
-  stopped dead at 256 KiB. The advertised limits now live in
-  `local_limits.dart` and seed the windows; windows auto-tune (double, up
-  to 16 MiB) when the peer uses one up within two RTTs, as quiche does.
+- **Lost control frames are sent again** (RFC 9000 §13.3, Q3): MAX_DATA,
+  MAX_STREAM_DATA and MAX_STREAMS (at their current values), RESET_STREAM,
+  STOP_SENDING, NEW_CONNECTION_ID, RETIRE_CONNECTION_ID, NEW_TOKEN and
+  HANDSHAKE_DONE. They were neither tracked nor repeated, so one lost
+  credit update stalled a stream for good. Packets carrying only control
+  frames are now ack-eliciting, as the RFC defines them.
+- **Merge of `main` onto `fix/cpp-port-defects`** (protocol correctness
+  wins): the review fixes D1-D29 are kept as they were; the features of
+  `main` below are ported on top of them. Found on the way:
+  - **Congestion window never grew**: a sender counted as
+    application-limited whenever bytes in flight were below the window, but
+    `send` stops a full packet short of it, so every packet was
+    application-limited. Now only with room for another full packet.
+  - **Active peer connection ID**: retire_prior_to moving off the active ID
+    left `activePeerConnectionIdSeq` behind, so `switchPeerConnectionId`
+    could pick an ID already retired.
+  - **Mutual TLS with message reassembly**: the client's Certificate and
+    CertificateVerify are read message by message (D6) like its Finished;
+    an empty Certificate is reported as no certificate.
+- **Client Initial padding when closing** (RFC 9000 §14.1, Q1): D17 pads
+  the Initials `send` builds; the CONNECTION_CLOSE a client sends during
+  the handshake is padded too.
+- **Flow control windows auto-tune** (Q2): windows double, up to 16 MiB,
+  when the peer uses one up within two RTTs, as quiche does (D10 seeds them
+  from the advertised limits).
 - **Connection ID rotation** (RFC 9000 §9.5): `issueSpareConnectionIds`
   keeps the peer supplied with unused IDs (up to its
   `active_connection_id_limit`, with random reset tokens);
